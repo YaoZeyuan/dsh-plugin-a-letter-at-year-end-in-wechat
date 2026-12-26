@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { renderLetter } from '../dist/letter-html.js'
 
 const port = Number(process.argv[2])
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('node test/flow-preview.mjs <port>')
@@ -49,6 +50,7 @@ function scene(name) {
 }
 
 function update(state, action, input) {
+  if (action === 'logout') Object.assign(state, { verified: undefined, rank: undefined })
   if (action === 'stop') Object.assign(state, { running: false, verified: undefined, rank: undefined })
   if (['start', 'detect', 'sources/discover'].includes(action)) {
     Object.assign(state, { running: true, accountStatus: 'active', sources: accounts.slice(0, 1) })
@@ -91,8 +93,8 @@ function parent(name) {
   const { state, path } = scene(name)
   if (pages.size >= 100) pages.delete(pages.keys().next().value)
   pages.set(id, state)
-  const selectors = { archive: '.desk-actions button:first-child', letters: '.desk-actions button:nth-child(2)',
-    tasks: '.desk-actions button:nth-child(2)', choices: '#group-controls summary', confirm: '#write-letter',
+  const selectors = { archive: '#archives', letters: '#history',
+    tasks: '#history', choices: '#adjust-groups', confirm: '#write-letter',
     consent: '#verify' }
   const selector = Object.hasOwn(selectors, name) ? selectors[name] : ''
   return `<!doctype html><meta charset="utf-8"><title>岁末来信 · 交互预览</title>
@@ -146,7 +148,13 @@ createServer(async (req, res) => {
       const output = path === 'api/analytics' ? {} : update(state, path.slice(4), JSON.parse(text || '{}'))
       return send(JSON.stringify(output), 'application/json')
     }
-    if (/^letters\/[\da-f-]+$/.test(path)) return send('<meta charset="utf-8"><article style="margin:10vh auto;max-width:34em;font:22px/2 KaiTi,serif;color:#563c2d"><p>南枝：</p><p>那年冬天，天一放晴，你就把阳台上的薄荷搬到了窗边。你说，等春天到了，要分给朋友们，一人一小盆。</p><p>愿来年，你也记得给自己留一盆。</p></article>')
+    if (/^letters\/[\da-f-]+$/.test(path)) {
+      const task = [...pages.values()].flatMap(snapshot => snapshot.tasks).find(item => item.id === path.slice('letters/'.length))
+      return send(renderLetter(
+        '南枝，见字如面。\n\n那年冬天，天一放晴，你就把阳台上的薄荷搬到了窗边。你说，等春天到了，要分给朋友们，一人一小盆。\n\n愿来年，你也记得给自己留一盆。',
+        { dateRange: task?.title },
+      ))
+    }
     if (!path || path === 'workspace' || /^tasks\/[\da-f-]+$/.test(path)) {
       const html = await readFile(join(web, 'index.html'), 'utf8')
       // Each iframe keeps its own synthetic session across Vue Router navigation.

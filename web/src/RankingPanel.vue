@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import type { RankJob } from '../../src/contracts.js'
+import PostalStamp from './PostalStamp.vue'
 import { rankingActive, type Dates } from './api.js'
 import { count, errorText, letterDateRanges, letterYearRange, percentage } from './format.js'
 import { chooseByCount, chooseByCoverage, rankGroups, selectionCounts } from './selection.js'
@@ -25,15 +26,23 @@ const from = ref(props.rank?.start ?? annual.start)
 const through = ref(props.rank?.end ?? annual.end)
 const currentYear = Number(recent.end.slice(0, 4))
 const years = Array.from({ length: currentYear - 2011 + 1 }, (_, index) => currentYear - index)
-const selectedYear = computed(() => {
+function initialRange() {
   const year = Number(from.value.slice(0, 4))
-  if (!years.includes(year)) return ''
-  const bounds = letterYearRange(year)
-  return from.value === bounds.start && through.value === bounds.end ? String(year) : ''
-})
+  if (years.includes(year)) {
+    const bounds = letterYearRange(year)
+    if (from.value === bounds.start && through.value === bounds.end) return String(year)
+  }
+  return from.value === recent.start && through.value === recent.end ? 'recent' : 'custom'
+}
+
+const range = ref(initialRange())
+const picker = ref<HTMLDialogElement>()
+const draft = ref<Set<string>>()
 const preset = ref('coverage')
 const custom = ref('')
+const customError = ref('')
 const search = ref('')
+const onlyChosen = ref(false)
 const selected = ref(new Set<string>())
 const mode = ref<WritingMode>('quick')
 const confirmation = ref<HTMLDialogElement>()
@@ -42,12 +51,12 @@ const matches = computed(() => props.rank?.start === from.value && props.rank?.e
 const running = computed(() => rankingActive(props.rank) || props.requesting)
 const ready = computed(() => matches.value && props.rank?.status === 'completed' && !running.value)
 const groups = computed(() => rankGroups(props.rank?.groups ?? []))
-const counts = computed(() => selectionCounts(groups.value, selected.value))
-const breakdown = computed(() => {
-  const direct = groups.value.filter(item => item.kind === 'private' && selected.value.has(item.id)).length
-  return direct + ' 个对话、' + (counts.value.groups - direct) + ' 个群聊'
-})
-const canExport = computed(() => ready.value && counts.value.groups > 0 && !props.busy)
+const hasResults = computed(() => ready.value && groups.value.length > 0)
+const selection = computed(() => draft.value ?? selected.value)
+const counts = computed(() => selectionCounts(groups.value, selection.value))
+const direct = computed(() => groups.value.filter(item => item.kind === 'private' && selection.value.has(item.id)).length)
+const chats = computed(() => counts.value.groups - direct.value)
+const canExport = computed(() => ready.value && !draft.value && counts.value.groups > 0 && !props.busy)
 const modeAvailable = computed(() => mode.value === 'quick' ? props.quickAvailable : props.handoffAvailable)
 const canWrite = computed(() => canExport.value && modeAvailable.value)
 const coverage = computed(() => counts.value.total
@@ -55,7 +64,8 @@ const coverage = computed(() => counts.value.total
   : '0%')
 const visible = computed(() => {
   const query = search.value.trim().toLocaleLowerCase('zh-CN')
-  return query ? groups.value.filter(group => group.name.toLocaleLowerCase('zh-CN').includes(query)) : groups.value
+  return groups.value.filter(group => (!onlyChosen.value || selection.value.has(group.id)) &&
+    (!query || group.name.toLocaleLowerCase('zh-CN').includes(query)))
 })
 const info = computed(() => {
   if (running.value) {
@@ -67,17 +77,13 @@ const info = computed(() => {
   if (matches.value && props.rank?.status === 'failed') return props.rank.error || '统计失败，请重试。'
   if (matches.value && props.rank?.status === 'cancelled') return '统计已取消。'
   if (ready.value && !groups.value.length) return '这段时间里没有找到你的发言。试试换一段时间，或先导入手机上的聊天记录吧。'
-  if (!matches.value && props.rank?.status === 'completed') return '时间变了，点「统计本人发言」再看看这段日子里的会话吧。'
   return ''
 })
 
-watch(() => props.rank?.status === 'completed' ? props.rank.id : null, id => {
+watch(() => ready.value ? props.rank?.id : undefined, id => {
   confirmation.value?.close()
-  if (!id) return
-  selected.value = chooseByCoverage(groups.value)
-  preset.value = 'coverage'
-  search.value = ''
-  custom.value = ''
+  picker.value?.close()
+  selected.value = id ? chooseByCoverage(groups.value) : new Set()
 }, { immediate: true })
 
 watch(canWrite, available => {
@@ -85,6 +91,7 @@ watch(canWrite, available => {
 })
 
 function startRank() {
+  if (running.value || props.busy) return
   if (from.value > through.value) {
     emit('error', '结束日期须等于或晚于开始日期。')
     return
@@ -92,33 +99,55 @@ function startRank() {
   emit('rank', { start: from.value, end: through.value })
 }
 
-function selectYear(event: Event) {
-  const year = Number((event.target as HTMLSelectElement).value)
-  if (!years.includes(year)) return
-  const range = letterYearRange(year)
-  from.value = range.start
-  through.value = range.end
+function selectRange() {
+  if (range.value === 'custom') return
+  const bounds = range.value === 'recent' ? recent : letterYearRange(Number(range.value))
+  from.value = bounds.start
+  through.value = bounds.end
+}
+
+function openPicker() {
+  draft.value = new Set(selected.value)
+  search.value = ''
+  onlyChosen.value = false
+  custom.value = ''
+  customError.value = ''
+  preset.value = 'manual'
+  picker.value?.showModal()
+}
+
+function applyChanges() {
+  if (!draft.value || !hasResults.value || customError.value) return
+  selected.value = draft.value
+  picker.value?.close()
+}
+
+function manualSelection() {
+  preset.value = 'manual'
+  customError.value = ''
 }
 
 function removePrivateChats() {
-  selected.value = new Set(groups.value.filter(item => item.kind === 'group' && selected.value.has(item.id)).map(item => item.id))
-  preset.value = 'manual'
+  draft.value = new Set(groups.value.filter(item => item.kind === 'group' && selection.value.has(item.id)).map(item => item.id))
+  manualSelection()
 }
 
 function applyPreset() {
-  selected.value = preset.value === 'coverage' ? chooseByCoverage(groups.value) : chooseByCount(groups.value, preset.value)
+  customError.value = ''
+  if (preset.value === 'custom') {
+    custom.value = ''
+    return
+  }
+  draft.value = preset.value === 'coverage' ? chooseByCoverage(groups.value) : chooseByCount(groups.value, preset.value)
 }
 
 function updateCustom(event: Event) {
-  if (event.target instanceof HTMLInputElement) custom.value = event.target.value
-}
-
-function applyCustom() {
+  custom.value = (event.target as HTMLInputElement).value
   try {
-    selected.value = chooseByCount(groups.value, custom.value.trim())
-    preset.value = 'manual'
+    draft.value = chooseByCount(groups.value, custom.value.trim())
+    customError.value = ''
   } catch (error) {
-    emit('error', errorText(error))
+    customError.value = errorText(error)
   }
 }
 
@@ -131,175 +160,137 @@ function exportGroups(write?: WritingMode) {
 
 <template>
   <section id="ranking" class="letter-plan" aria-label="准备来信">
-    <div class="plan-columns">
-      <div class="materials">
-        <section aria-labelledby="dates-heading">
-          <div class="plan-row">
-            <h2 id="dates-heading"><span aria-hidden="true">01</span>想回望哪段时光？</h2>
-            <div class="date-shortcuts" role="group" aria-label="日期快捷选择">
-              <select id="year" :value="selectedYear" :disabled="running" aria-label="选择年份" @change="selectYear">
-                <option disabled value="">选年份</option>
-                <option v-for="year in years" :key="year" :value="String(year)">{{ year }} 年</option>
-              </select>
-              <button type="button" :disabled="running"
-                :aria-pressed="from === recent.start && through === recent.end" @click="from = recent.start; through = recent.end">
-                最近 365 天
-              </button>
-            </div>
-          </div>
-          <form id="rank-form" class="dates" @submit.prevent="startRank">
-            <label class="field">
-              <span>开始日期</span>
-              <input id="from" v-model="from" name="start" type="date" :disabled="running" required>
-            </label>
-            <span aria-hidden="true">至</span>
-            <label class="field">
-              <span>结束日期</span>
-              <input id="through" v-model="through" name="end" type="date" :disabled="running" required>
-            </label>
-          </form>
-          <aside class="local-tip">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v4m-5 0h10"/></svg>
-            <div>这里只能读到电脑微信里看得到的聊天记录。
-              <details>
-                <summary>想把手机上的聊天也写进信里？</summary>
-                <p>点开电脑微信左下角的「☰」，选择「聊天记录管理 → 导入聊天记录」。按微信提示把手机上的记录导入这台电脑，完成后回来重新统计就好。</p>
-              </details>
-            </div>
-          </aside>
-        </section>
-        <section class="conversations" aria-labelledby="ranking-heading">
-          <div class="plan-row">
-            <h2 id="ranking-heading"><span aria-hidden="true">02</span>选择会话</h2>
-            <button id="rank" class="button" :class="{ quiet: ready }" form="rank-form" type="submit" :disabled="busy || running">
-              {{ running ? '正在统计…' : ready ? '重新统计' : '统计本人发言' }}
-            </button>
-          </div>
-          <p v-if="info" id="rank-info" role="status">{{ info }}</p>
-          <progress v-if="running && !requesting" id="rank-progress" class="progress" aria-label="会话发言统计进度"
-            :max="rank?.progress.total || undefined" :value="rank?.progress.total ? rank.progress.checked : undefined"></progress>
-          <p v-if="!info && !ready" class="plan-note">
-            对话和群聊一起统计。先选出你最常说话的会话，直到覆盖这段时间里你超过 80% 的发言。你可以再调整。
-          </p>
-          <div v-if="ready && groups.length" id="group-controls" class="group-controls">
-            <p id="selection-count" role="status">
-              已选 {{ breakdown }}，涵盖你这段时间 <strong id="coverage">{{ coverage }}</strong> 的发言。
-            </p>
-            <details>
-              <summary>调整会话</summary>
-              <div class="selectors">
-                <label class="field">
-                  <span>按本人发言数选择</span>
-                  <select id="preset" v-model="preset" @change="applyPreset">
-                    <option value="coverage">覆盖超过 80%</option>
-                    <option value="10">前 10 个</option>
-                    <option value="30">前 30 个</option>
-                    <option value="50">前 50 个</option>
-                    <option value="100">前 100 个</option>
-                    <option value="all">全部会话</option>
-                    <option value="manual" disabled>手动选择</option>
-                  </select>
-                </label>
-                <form id="custom-form" class="inline-form custom" @submit.prevent="applyCustom">
-                  <label class="field">
-                    <span>输入会话数</span>
-                    <input id="custom-count" :value="custom" type="number" min="1" step="1" placeholder="前几个会话"
-                      required @input="updateCustom">
-                  </label>
-                  <button class="button quiet" type="submit">应用</button>
-                </form>
-                <label class="field search">
-                  <span>查找会话</span>
-                  <input id="search" v-model="search" type="search" autocomplete="off" placeholder="输入联系人或群聊名称">
-                </label>
-              </div>
-              <div class="plan-row">
-                <p class="group-total">已选 {{ count.format(counts.groups) }} 个会话 · 本人发言 {{ count.format(counts.covered) }} / {{ count.format(counts.total) }} 条</p>
-                <button v-if="groups.some(item => item.kind === 'private' && selected.has(item.id))"
-                  class="text-link" type="button" @click="removePrivateChats">取消勾选所有对话</button>
-              </div>
-              <div id="group-list-frame" class="group-list-frame" tabindex="0" aria-label="会话排行">
-                <table class="group-table">
-                  <thead>
-                    <tr><th scope="col">会话</th><th scope="col">本人发言数</th></tr>
-                  </thead>
-                  <tbody id="group-list">
-                    <tr v-for="group in visible" :key="group.id">
-                      <td>
-                        <label class="group-check">
-                          <input v-model="selected" type="checkbox" :value="group.id" @change="preset = 'manual'">
-                          <small :class="group.kind">{{ group.kind === 'private' ? '对话' : '群聊' }}</small>
-                          <span>{{ group.name }}</span>
-                        </label>
-                      </td>
-                      <td>{{ count.format(group.count) }}</td>
-                    </tr>
-                  </tbody>
-                </table>
-                <p v-if="!visible.length" id="no-match" class="empty">没有匹配的会话。</p>
-              </div>
-            </details>
-          </div>
-        </section>
-      </div>
-
-      <section class="writing" aria-labelledby="mode-heading">
-        <h2 id="mode-heading"><span aria-hidden="true">03</span>想怎样写这封信？</h2>
-        <div class="modes" role="radiogroup" aria-labelledby="mode-heading">
-          <label class="mode" :class="{ chosen: mode === 'quick' }">
-            <svg viewBox="0 0 56 56" aria-hidden="true">
-              <path d="M5 22 27 6l23 16v26H5Z" fill="#ead8b4" />
-              <path d="M12 27V12h31v15L28 38Z" fill="#fffdf5" />
-              <path d="M18 18h18m-18 5h15m-15 5h7" stroke="#bf966a" />
-              <path d="m5 22 23 15 22-15v26H5Z" fill="#f9ecd1" />
-              <path d="m5 48 19-14m26 14L32 34" />
-              <circle cx="28" cy="36" r="5" fill="#933d2e" stroke="#813120" />
-              <path d="m26 36 1.5 1.5 3-3.5" stroke="#ffedc2" />
-            </svg>
-            <span><strong id="quick-label">快速模式</strong>
-              <span id="quick-description">我来整理这段时间的聊天，写好后，你在这里拆信。</span>
-            </span>
-            <input v-model="mode" name="letter-mode" type="radio" value="quick"
-              aria-labelledby="quick-label" aria-describedby="quick-description">
-          </label>
-          <label class="mode" :class="{ chosen: mode === 'free' }">
-            <svg viewBox="0 0 56 56" aria-hidden="true">
-              <path d="M9 10h31a5 5 0 0 1 5 5v20a5 5 0 0 1-5 5H21l-10 7v-7H9a5 5 0 0 1-5-5V15a5 5 0 0 1 5-5Z"
-                fill="#fcf0d8" />
-              <path d="M12 19h22m-22 6h17m-17 6h11" stroke="#bb9468" />
-              <path d="m27 41 3-8 17-20c3-3 8 1 6 5L35 38Z" fill="#eed3a6" />
-              <path d="m30 33 5 5 15-17-6-5Z" fill="#933d2e" stroke="#813120" />
-              <path d="m27 41 4-2-2-2Z" fill="currentColor" />
-            </svg>
-            <span><strong id="free-label">自由模式</strong>
-              <span id="free-description">另开一段 DSH 对话。你可以补充往事、换个语气，一起改到满意。</span>
-            </span>
-            <input v-model="mode" name="letter-mode" type="radio" value="free"
-              aria-labelledby="free-label" aria-describedby="free-description">
-          </label>
+    <PostalStamp :year="through.slice(0, 4) || String(currentYear)" />
+    <h2 id="dates-heading">想回望哪段时光？</h2>
+    <form id="rank-form" aria-labelledby="dates-heading" @submit.prevent="startRank">
+      <div class="range row">
+        <select id="year" v-model="range" :disabled="running" aria-label="选择年份" @change="selectRange">
+          <option v-for="year in years" :key="year" :value="String(year)">{{ year }} 年</option>
+          <option value="recent">最近 365 天</option>
+          <option value="custom">自定义日期</option>
+        </select>
+        <span v-if="range !== 'custom'" class="period" aria-label="北京时间">
+          {{ from.replaceAll('-', '.') }} — {{ through.replaceAll('-', '.') }}
+        </span>
+        <div v-else class="dates row">
+          <input id="from" v-model="from" name="start" type="date" aria-label="开始日期" :disabled="running" required>
+          至
+          <input id="through" v-model="through" name="end" type="date" aria-label="结束日期" :disabled="running" required>
         </div>
-        <p v-if="!modeAvailable" class="plan-note" role="status">
-          {{ mode === 'quick' ? '当前 DSH 暂时无法使用快速模式。' : '当前 DSH 暂时无法打开写信对话。' }}你可以先收集材料。
+      </div>
+      <aside class="local-tip">
+        这里只能读到电脑微信里看得见的聊天。
+        <details>
+          <summary>想把手机上的聊天也写进信里？</summary>
+          <p>点开电脑微信左下角的「☰」，选择「聊天记录管理 → 导入聊天记录」。按微信提示把手机上的记录导入这台电脑，完成后回来重新统计就好。</p>
+        </details>
+      </aside>
+      <p v-if="info" id="rank-info" role="status">{{ info }}</p>
+      <progress v-if="running" id="rank-progress" class="progress" aria-label="会话发言统计进度"
+        :max="rank?.progress.total || undefined"
+        :value="!requesting && rank?.progress.total ? rank.progress.checked : undefined"></progress>
+      <div class="row" :class="hasResults ? 'between ruled' : 'actions'">
+        <h3 v-if="hasResults" id="ranking-heading">把谁的声音带进信里？</h3>
+        <button id="rank" :class="hasResults ? 'text-link subtle' : 'button'" type="submit" :disabled="busy || running">
+          {{ running ? '正在统计…' : ready ? '重新统计' : '统计本人发言' }}
+        </button>
+        <slot v-if="!hasResults && !running" name="archives" />
+      </div>
+    </form>
+    <template v-if="hasResults">
+      <section id="group-controls" aria-labelledby="ranking-heading">
+        <p id="selection-count" class="scope" role="status">
+          已选 <b>{{ direct }}</b> 个对话、<b>{{ chats }}</b> 个群聊，涵盖你 <b id="coverage">{{ coverage }}</b> 的发言。
         </p>
-        <p v-else class="plan-note" role="status">
-          {{ mode === 'quick' ? '材料备好后，DSH 默认模型就会开始写信。' : '材料备好后，会自动为你打开写信的 DSH 对话。' }}
-        </p>
-        <div class="writing-actions">
-          <button id="write-letter" class="button" type="button" :disabled="!canWrite" @click="confirmation?.showModal()">
-            开始材料收集
-          </button>
-          <button id="export" class="text-link" type="button" title="只把材料留在这台电脑上，暂时不交给模型"
-            :disabled="!canExport" @click="exportGroups()">
-            只收集材料
-          </button>
+        <div class="row between">
+          <span class="note">从你说话最多的会话选起，默认选到超过八成。</span>
+          <button id="adjust-groups" class="text-link" type="button" aria-haspopup="dialog" :disabled="busy" @click="openPicker">调整会话</button>
         </div>
       </section>
-    </div>
+      <section class="ruled" aria-labelledby="mode-heading">
+        <h3 id="mode-heading">这封信，想怎么写？</h3>
+        <div class="modes" role="radiogroup" aria-labelledby="mode-heading">
+          <label class="mode">
+            <input v-model="mode" name="letter-mode" type="radio" value="quick"
+              aria-labelledby="quick-label" aria-describedby="quick-description">
+            <span><strong id="quick-label">快速模式</strong>
+              <span id="quick-description">我来读、摘记、写信。等写好了，你在这里拆信。</span>
+            </span>
+          </label>
+          <label class="mode">
+            <input v-model="mode" name="letter-mode" type="radio" value="free"
+              aria-labelledby="free-label" aria-describedby="free-description">
+            <span><strong id="free-label">自由模式</strong>
+              <span id="free-description">另开一段 DSH 对话。你可以补充往事，一起慢慢改。</span>
+            </span>
+          </label>
+        </div>
+        <p class="note writing-note" role="status">
+          <template v-if="!modeAvailable">
+            {{ mode === 'quick' ? '当前 DSH 暂时无法使用快速模式。' : '当前 DSH 暂时无法打开写信对话。' }}你可以先收集材料。
+          </template>
+          <template v-else>
+            材料会留在这台电脑上。{{ mode === 'quick' ? '随后自动交给模型写信。' : '随后在 DSH 打开新对话。' }}
+          </template>
+        </p>
+        <div class="actions row">
+          <button id="write-letter" class="button" type="button" :disabled="!canWrite" aria-haspopup="dialog" @click="confirmation?.showModal()">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 21 4-12 8-4 4 4-4 8-12 4zm0 0 7-7M14 6l4-4 4 4-4 4"/><circle cx="11.3" cy="12.7" r="1.8"/></svg>
+            开始材料收集
+          </button>
+          <button id="export" class="text-link subtle" type="button" title="只把材料留在这台电脑上，暂时不交给模型"
+            :disabled="!canExport" @click="exportGroups()">只收集材料</button>
+        </div>
+      </section>
+    </template>
+
+    <dialog ref="picker" class="panel picker" aria-labelledby="pick-title" @close="draft = undefined">
+      <div class="row between">
+        <h2 id="pick-title">挑选会话</h2>
+        <button class="text-link dismiss" type="button" aria-label="关闭并放弃调整" @click="picker?.close()">×</button>
+      </div>
+      <template v-if="draft">
+        <p class="scope" role="status">已选 <b>{{ direct }}</b> 个对话、<b>{{ chats }}</b> 个群聊，涵盖你 <b>{{ coverage }}</b> 的发言。</p>
+        <div class="row filter">
+          <input id="search" v-model="search" type="search" autocomplete="off" placeholder="查找对话或群聊" aria-label="查找会话">
+          <select id="preset" v-model="preset" aria-label="按本人发言数选择" @change="applyPreset">
+            <option value="manual" disabled>快捷选择</option>
+            <option value="coverage">超过八成</option>
+            <option v-for="n in [10, 30, 50, 100]" :key="n" :value="String(n)">前 {{ n }} 个</option>
+            <option value="all">全部会话</option>
+            <option value="custom">自定义数量</option>
+          </select>
+          <input v-if="preset === 'custom'" id="custom-count" :value="custom" type="number" min="1" step="1"
+            placeholder="前几个" aria-label="输入会话数" @input="updateCustom">
+        </div>
+        <p v-if="customError" role="alert" class="notice error">{{ customError }}</p>
+        <div class="row options">
+          <button class="text-link subtle" type="button" :disabled="!direct" @click="removePrivateChats">取消勾选所有对话</button>
+          <button class="text-link subtle" type="button" @click="draft?.clear(); manualSelection()">清空</button>
+          <label class="row"><input v-model="onlyChosen" type="checkbox">只看已选</label>
+        </div>
+        <div id="group-list-frame" class="list" tabindex="0" role="group" aria-label="会话排行">
+          <div id="group-list">
+            <label v-for="group in visible" :key="group.id" class="entry">
+              <input v-model="draft" type="checkbox" :value="group.id" :aria-label="group.name" @change="manualSelection">
+              <span>{{ group.name }}</span>
+              <small>{{ group.kind === 'private' ? '对话' : '群聊' }}</small>
+              <span class="number">{{ count.format(group.count) }}</span>
+            </label>
+            <p v-if="!visible.length" id="no-match" class="note">这里暂时没有符合条件的会话。</p>
+          </div>
+        </div>
+        <div class="row between">
+          <span class="note">已选 {{ count.format(counts.groups) }} 个会话 · 本人发言 {{ count.format(counts.covered) }} / {{ count.format(counts.total) }} 条</span>
+          <button id="apply-groups" class="button" type="button" :disabled="!!customError" @click="applyChanges">选好了</button>
+        </div>
+      </template>
+    </dialog>
     <dialog ref="confirmation" class="panel confirmation" aria-labelledby="confirm-heading" aria-describedby="model-notice">
       <h2 id="confirm-heading">确认这次写信的材料</h2>
       <dl>
         <div><dt>时间</dt><dd>{{ from }} 至 {{ through }}（北京时间）</dd></div>
-        <div><dt>范围</dt><dd>{{ breakdown }}，涵盖你 {{ coverage }} 的发言</dd></div>
+        <div><dt>范围</dt><dd>{{ direct }} 个对话、{{ chats }} 个群聊，涵盖你 {{ coverage }} 的发言</dd></div>
         <div><dt>写法</dt><dd>{{ mode === 'quick' ? '快速模式' : '自由模式' }}</dd></div>
       </dl>
       <div id="model-notice">
@@ -317,121 +308,74 @@ function exportGroups(write?: WritingMode) {
 </template>
 
 <style scoped>
-.letter-plan {
-  --seal: #933d2e;
-  --rule: #ddcdb3;
-  --soft: #745f50;
-  container: letter-plan / inline-size;
-  min-width: 0;
-}
-.plan-columns {
-  display: grid;
-  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-  gap: clamp(24px, 4cqw, 44px);
-}
-.plan-row, .date-shortcuts, .writing-actions, .confirm-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 8px 16px;
-}
-.plan-row { justify-content: space-between; }
-h2 { font: 600 clamp(21px, 2.65cqw, 25px)/1.4 var(--heading); color: #442c20; }
-h2 span { font: italic 17px Georgia, serif; margin-right: 12px; color: var(--seal); }
-button.text-link, .date-shortcuts button {
-  color: var(--seal);
-  background: transparent;
-  padding: 5px 0;
-  font-size: 14px;
-  border: 0;
-  cursor: pointer;
-  text-underline-offset: 5px;
-}
-.date-shortcuts button { font-size: 13px; color: var(--soft); }
-.date-shortcuts select { border: 1px solid var(--rule); padding: 5px 6px; background: #fffaf1; color: var(--seal); font-size: 14px; border-radius: 6px; }
-.local-tip { display: flex; gap: 9px; color: var(--soft); margin-top: 16px; font-size: 14px; line-height: 1.7; }
-.local-tip svg { width: 18px; height: 18px; margin-top: 3px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; }
-.local-tip summary { padding: 0; }
-.local-tip p { margin: 6px 0 0; }
-.group-check small { flex: none; font-size: 12px; background: #f1e7d7; padding: 2px 5px; border-radius: 4px; color: var(--soft); }
-.group-check small.private { background: #e2eee3; color: #335b45; }
-.date-shortcuts button[aria-pressed="true"], .date-shortcuts button:hover { color: var(--seal); text-decoration: underline; }
-button.text-link:disabled, .date-shortcuts button:disabled { cursor: default; opacity: .55; text-decoration: none; }
-.dates {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
-  gap: 10px;
-  align-items: end;
-  margin-top: 18px;
-}
-.dates > span { line-height: 42px; font-size: 14px; color: var(--soft); }
-.conversations { border-top: 1px solid var(--rule); margin-top: 26px; padding-top: 24px; }
-#rank { font-size: 14px; min-height: 36px; }
-#rank-info, .plan-note, .group-total { color: var(--soft); font-size: 14px; line-height: 1.85; margin: 14px 0 0; }
-#rank-progress { margin-top: 10px; }
-#selection-count { font-size: 15px; line-height: 1.9; margin: 14px 0 8px; }
-#selection-count strong { color: var(--seal); font: 600 24px Georgia, serif; }
-summary { width: fit-content; color: var(--seal); cursor: pointer; font-size: 14px; padding: 4px 0; }
-.selectors { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin-top: 12px; }
-.search { grid-column: 1 / -1; }
-.group-total { font-size: 13px; margin: 10px 0; }
-.group-list-frame { max-height: min(42vh, 360px); overflow: auto; }
-.group-table { border-spacing: 0; width: 100%; table-layout: fixed; text-align: left; font-size: 14px; }
-.group-table th { position: sticky; top: 0; background: #f5ebdc; font-weight: 500; padding: 8px; color: var(--soft); }
-.group-table :is(th, td):last-child { text-align: right; width: 98px; }
-.group-table td { padding: 9px 8px; border-bottom: 1px solid #ecdcca; font-variant-numeric: tabular-nums; }
-.group-check { display: flex; align-items: center; gap: 9px; cursor: pointer; overflow-wrap: anywhere; }
-.group-check input { flex: 0 0 auto; width: 16px; height: 16px; accent-color: var(--seal); margin: 0; }
-.writing { border-left: 1px solid var(--rule); padding-left: clamp(24px, 4cqw, 44px); }
-.modes { display: grid; gap: 12px; margin-top: 18px; }
-.mode {
-  display: grid;
-  grid-template-columns: 52px minmax(0, 1fr) 18px;
-  gap: 14px;
-  align-items: center;
-  padding: 15px 16px;
-  cursor: pointer;
-  background: rgb(255 253 247 / 60%);
-  border: 1px solid var(--rule);
-  border-radius: 10px;
-}
-.mode svg { width: 100%; stroke: #8f5d3b; stroke-linejoin: round; stroke-linecap: round; stroke-width: 1.4; }
-.mode strong { color: #4a3021; display: block; font-size: 16px; font-weight: 600; margin-bottom: 5px; }
-.mode > span > span { display: block; color: var(--soft); font-size: 14px; line-height: 1.65; }
-.mode input { width: 17px; height: 17px; accent-color: var(--seal); margin: 0; }
+.row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.between { justify-content: space-between; }
+#dates-heading { font: 400 clamp(32px, 2.5vw, 44px)/1.4 var(--heading); margin: 34px 0 16px; }
+h3 { font: 400 22px/1.6 var(--heading); margin: 0; }
+.range { margin: 20px 0; }
+.period, .note, .options { font-size: 13px; color: var(--muted); line-height: 1.75; }
+#year { font: 400 26px var(--heading); padding: 7px 4px; border: 0; border-radius: 0; border-bottom: 1px solid #b3896e; color: var(--accent); background: transparent; }
+.dates { gap: 6px; font-size: 14px; }
+input:not([type=radio], [type=checkbox]), select { min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 4px; background: #fffaf0; color: var(--ink); }
+.local-tip, #rank-info { color: var(--muted); font-size: 14px; line-height: 1.8; }
+.local-tip summary { cursor: pointer; width: fit-content; color: var(--accent); }
+.local-tip summary:hover { text-decoration: underline; text-underline-offset: 4px; }
+.local-tip p { margin: 9px 0 0; padding-left: 18px; }
+#rank-info { margin: 16px 0 0; }
+#rank-progress { width: 100%; margin-top: 10px; }
+.ruled { border-top: 1px solid var(--line); margin-top: 23px; padding-top: 23px; }
+.text-link.subtle { color: var(--muted); }
+.scope { margin: 6px 0; color: #544133; font-size: 16px; line-height: 1.7; }
+.scope b { font: 400 23px Georgia, serif; color: var(--accent); }
+.modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
+.mode { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; border: 1px solid #c2a98b; border-radius: 4px; padding: 14px; }
+.mode strong { display: block; margin-bottom: 5px; font-size: 16px; font-weight: 500; }
+.mode span span { display: block; font-size: 13px; color: #705a46; line-height: 1.75; }
+input[type=checkbox], input[type=radio] { flex: none; margin: 0; width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
+.mode input { margin-top: 5px; }
 .mode:hover { border-color: #ba896a; }
-.mode.chosen { background: #fdf0df; border-color: #aa5941; }
-.mode.chosen strong { color: var(--seal); }
-.writing-actions { margin-top: 20px; }
-#write-letter { flex: 1; }
-.confirmation {
-  color: #482f22;
-  width: min(460px, calc(100% - 32px));
-  max-height: calc(100% - 32px);
-  padding: 28px;
-  border: 1px solid var(--rule);
-  background: #fffaf0;
-  box-shadow: 0 18px 68px #30190244;
-}
-.confirmation::backdrop { background: rgb(35 17 9 / 52%); }
-.confirmation dl { margin-block: 18px; padding-block: 14px; border-block: 1px solid var(--rule); }
+.mode:has(:checked) { background: #ecd5b44d; border-color: #a5563c; }
+.writing-note { margin: 20px 0 0; }
+.actions { margin-top: 26px; gap: 10px 24px; }
+.writing-note + .actions { margin-top: 14px; }
+#write-letter { display: inline-flex; align-items: center; justify-content: center; gap: .54em; }
+#write-letter svg { width: 1.2em; height: 1.2em; stroke: currentColor; fill: none; stroke-width: 1.45; stroke-linejoin: round; stroke-linecap: round; }
+.picker, .confirmation { width: min(680px, 94vw); max-height: 94dvh; padding: clamp(22px, 4vw, 40px); }
+dialog h2 { font: 400 30px/1.4 var(--heading); margin: 0; }
+.dismiss { font-size: 24px; padding: 4px; }
+.filter { margin: 15px 0 8px; gap: 10px; }
+#search { flex: 1 1 140px; }
+#custom-count { width: 92px; }
+.options label { margin-left: auto; cursor: pointer; }
+.list { overflow: auto; min-height: 96px; max-height: 36dvh; border-block: 1px solid var(--line); margin: 12px 0; padding-right: 6px; }
+.entry { display: flex; align-items: center; padding: 11px 4px; gap: 14px; cursor: pointer; }
+.entry + .entry { border-top: 1px solid #b59b772e; }
+.entry span:first-of-type { flex: 1; overflow-wrap: anywhere; }
+.entry:hover { color: var(--accent); }
+.entry small { color: var(--muted); }
+.number { width: 70px; text-align: right; font-variant-numeric: tabular-nums; }
+.confirmation { width: min(500px, 94vw); }
+.confirmation dl { margin-block: 18px; padding-block: 14px; border-block: 1px solid var(--line); }
 .confirmation dl > div { display: grid; grid-template-columns: 3em 1fr; font-size: 14px; line-height: 1.8; }
-.confirmation dt { color: var(--soft); }
+.confirmation dt { color: var(--muted); }
 .confirmation dd { margin: 0; }
-#model-notice p { margin: 8px 0; font-size: 14px; line-height: 1.75; color: var(--soft); }
-.confirm-actions { justify-content: flex-end; margin-top: 20px; }
-@media (prefers-reduced-motion: no-preference) {
-  .mode { transition: border-color .16s, background .16s; }
-  .confirmation[open] { animation: unfold .18s ease-out; }
-  @keyframes unfold { from { opacity: .1; transform: translateY(5px); } }
+#model-notice p { margin: 8px 0; font-size: 14px; line-height: 1.75; color: var(--muted); }
+.confirm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; justify-content: flex-end; margin-top: 20px; }
+@media (max-height: 875px) {
+  #dates-heading { margin: 17px 0 10px; font-size: 32px; }
+  .range { margin: 12px 0 14px; }
+  .ruled { margin-top: 15px; padding-top: 15px; }
+  .modes { margin-top: 9px; }
+  .mode { padding: 10px; }
+  .writing-note { margin-top: 13px; }
 }
-@container letter-plan (max-width: 740px) {
-  .plan-columns { grid-template-columns: minmax(0, 1fr); }
-  .writing { border-left: 0; border-top: 1px solid var(--rule); padding: 24px 0 0; }
+@media (max-height: 735px) {
+  .ruled { margin-top: 11px; padding-top: 11px; }
+  .scope { margin: 1px 0; }
+  .writing-note + .actions { margin-top: 10px; }
 }
-@container letter-plan (max-width: 355px) {
-  .dates, .selectors { grid-template-columns: minmax(0, 1fr); }
-  .dates > span { display: none; }
-  .mode { grid-template-columns: 38px minmax(0, 1fr) 18px; gap: 10px; padding: 12px; }
+@media (max-width: 590px) {
+  .modes { grid-template-columns: minmax(0, 1fr); }
+  .entry { gap: 8px; }
 }
 </style>

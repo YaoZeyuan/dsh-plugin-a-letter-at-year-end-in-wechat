@@ -1,33 +1,88 @@
+<script setup lang="ts">
+import { nextTick, ref } from 'vue'
+
+const seal = ref<HTMLButtonElement>()
+const opening = ref(false)
+
+async function unseal() {
+  opening.value = true
+  await nextTick()
+  // With reduced motion there are no animations, so the reader opens immediately.
+  const animations = seal.value?.getAnimations({ subtree: true }) ?? []
+  await Promise.allSettled(animations.map(animation => animation.finished))
+  opening.value = false
+}
+
+defineExpose({ unseal })
+</script>
+
 <template>
-  <svg class="seal" viewBox="0 0 224 140" fill="none" aria-hidden="true" stroke-linecap="round" stroke-linejoin="round">
-    <ellipse cx="112" cy="125" rx="87" ry="4.5" fill="#b7905b" opacity=".15" />
-    <g stroke="#bb915b">
-      <rect x="31" y="18" width="162" height="100" rx="4" fill="#f3e4c6" />
-      <path d="M32 116 103 59Q112 52 121 59L192 116Q192 118 189 118H35Q32 118 32 116Z" fill="#fff4da" />
-      <path d="M32 20Q32 18 35 18H189Q192 18 192 20L121 81Q112 89 103 81Z" fill="#fffaec" />
-      <path d="M38 20 103 76Q112 84 121 76L186 20" opacity=".6" stroke-width=".8" />
-      <path d="M21 43 12 39M22 32 19 24M202 95 213 98M201 103 206 110" />
-    </g>
-    <g class="wax">
-      <path fill="#7a2c24" d="M107 54q8-3 13 1l6 4q5 3 4 9l1 6q-2 9-8 10l-5 4q-9 3-14-1l-5-2q-6-5-5-10l-1-8q1-7 7-9Z" />
-      <circle cx="112" cy="70" r="16" fill="#933d2e" stroke="#c16f4f" />
-      <circle cx="112" cy="70" r="12.5" stroke="#e5b97e" stroke-width=".7" />
-      <path d="M107 77Q108 71 118 64M110 72Q106 68 108 64 112 66 110 72ZM112 70Q116 68 119 70 116 74 112 70Z"
-        stroke="#f8dc9d" stroke-width="1.2" />
-    </g>
-  </svg>
+  <button ref="seal" type="button" class="seal" :class="{ opening }" aria-label="揭开火漆">
+    <span class="flap"></span>
+    <span class="wax" aria-hidden="true">信</span>
+  </button>
 </template>
 
 <style scoped>
-.seal { width: min(210px, 60%); display: block; margin: 16px auto; }
+.seal {
+  display: block;
+  position: relative;
+  width: min(480px, 75vw, 59vh);
+  aspect-ratio: 1.73;
+  margin: clamp(26px, 5vh, 48px) auto;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: #f1dcb4 var(--grain);
+  box-shadow: 0 15px 72px #0e0706a3;
+  transform: rotate(-3deg);
+  cursor: pointer;
+}
+.seal::before, .seal::after, .flap {
+  content: '';
+  position: absolute;
+  inset: 0;
+  clip-path: polygon(0 0, 0 100%, 58% 59%, 100% 100%, 100% 0, 50% 63%);
+  background: #ecd4aa var(--grain);
+}
+.seal::after { clip-path: polygon(0 100%, 50% 39%, 100% 100%); background-color: #f6e4c6; }
+.flap {
+  z-index: 1;
+  background-color: #f9eacb;
+  clip-path: polygon(0 0, 100% 0, 100% 4%, 52% 61%, 49% 61%, 0 4%);
+  transform-origin: center top;
+}
+.wax {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  left: 50%;
+  top: 55%;
+  z-index: 2;
+  transform: translate(-50%, -50%);
+  width: 16%;
+  aspect-ratio: 1;
+  border-radius: 49% 54% 48% 42%;
+  background: #923a25 var(--grain);
+  color: #ffd094;
+  font: 400 clamp(20px, 4vh, 32px)/1 var(--brush);
+  box-shadow: 0 3px 8px #4b170c6b, inset 0 0 0 4px #a5472d, inset 0 0 0 6px #682719, inset 2px 1px 10px 6px #c26643;
+}
 @media (prefers-reduced-motion: no-preference) {
-  .seal { animation: arrive .5s ease-out both; }
-  .wax { transform-origin: 112px 70px; animation: stamp .32s .22s ease-out both; }
+  .seal { transition: transform .36s; }
+  .seal:hover { transform: rotate(0deg) translateY(-8px); }
+  .opening { animation: slide .68s both; }
+  .opening .wax { animation: lift .25s forwards; }
+  .opening .flap { animation: unseal .45s .12s forwards; }
 }
-@keyframes arrive {
-  from { opacity: 0; transform: translateY(8px) rotate(-3deg); }
+@keyframes lift {
+  to { opacity: 0; transform: translate(-50%, -75%) scale(1.1); }
 }
-@keyframes stamp {
-  from { opacity: 0; transform: scale(1.25); }
+@keyframes unseal {
+  to { transform: perspective(1000px) rotateX(174deg); }
+}
+@keyframes slide {
+  55% { transform: translateY(4vh); opacity: 1; }
+  100% { opacity: 0; transform: translateY(8vh); }
 }
 </style>

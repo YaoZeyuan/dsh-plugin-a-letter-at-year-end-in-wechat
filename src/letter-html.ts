@@ -86,29 +86,59 @@ function embeddedFont(fontCss?: string): string {
 const style = `
 :root {
   color-scheme: light;
-  background: #efebe2;
-  color: #292720;
-  font: 18px/1.85 '${letterFontFamily}', 'Kaiti SC', KaiTi, '楷体', 'Songti SC', SimSun, serif;
+  background: #eee6d8;
+  color: #3a2e20;
+  font: 20px/2 '${letterFontFamily}', 'Kaiti SC', STKaiti, KaiTi, '楷体', 'Songti SC', SimSun, serif;
 }
 *, *::before, *::after { box-sizing: border-box; }
-body { margin: 0; padding: clamp(.65rem, 5vw, 4rem) clamp(.65rem, 4vw, 2rem); }
+body { margin: 0; padding: 4vh 3vw; }
 main {
-  max-width: 45rem;
+  max-width: 38rem;
   margin: 0 auto;
-  padding: clamp(1.3rem, 7vw, 4.2rem);
-  background: #fdfaf1;
-  border: 1px solid #ddd5c5;
+  padding: clamp(1.3rem, 7vw, 3.8rem);
+  background: #fcf6e9;
+  border: 1px solid #cab89888;
+  outline: 1px solid #ceb89688;
+  outline-offset: -10px;
   box-shadow: 0 .5rem 2rem #3d332314;
   overflow-wrap: anywhere;
 }
-header { margin-bottom: 1.85rem; padding-bottom: 1.4rem; border-bottom: 1px solid #d8ccbc; }
-h1, h2, h3, h4, h5, h6 { line-height: 1.32; }
-h1 { margin: 0; font-size: clamp(1.75rem, 5vw, 2.8rem); font-weight: 600; }
-h2 { font-size: 1.45rem; }
-h3 { font-size: 1.25rem; }
-.label, .date-range { color: #655a4b; }
+header { position: relative; margin-bottom: 1.85rem; padding-right: 7rem; min-height: 4rem; }
+h1, h2, h3, h4, h5, h6 { line-height: 1.45; }
+h1 { margin: 0; font-size: clamp(1.4rem, 4vw, 1.8rem); font-weight: normal; }
+h2 { font-size: 1.35rem; }
+h3 { font-size: 1.18rem; }
+.label, .date-range { color: #905d40; }
 .label { margin-bottom: .4rem; font-size: .82rem; letter-spacing: .12em; }
-.date-range { margin: .6rem 0 0; font-size: .88rem; }
+.date-range { margin: .6rem 0 0; font-size: .86rem; }
+.postmark { width: 6.4rem; position: absolute; top: -.35rem; right: 0; transform: rotate(-9deg); color: #995b3d; }
+.seal { text-align: right; margin-top: 2rem; }
+.seal span {
+  display: inline-block;
+  writing-mode: vertical-rl;
+  letter-spacing: .12em;
+  font-size: .8rem;
+  line-height: 1.35;
+  border-radius: 3px;
+  padding: .3em .15em .2em;
+  transform: rotate(-5deg);
+  color: #fff1d5;
+  background: #a5402e;
+  border: 1px solid #a5402e;
+  box-shadow: inset 0 0 0 1px #ffddac;
+}
+@media (max-width: 540px) {
+  header { padding-right: 0; }
+  .postmark { display: none; }
+}
+@media screen {
+  :root { font-size: clamp(18px, 2.8vw, 21px); }
+}
+@media screen and (max-width: 860px) {
+  :root { background: #fcf6e9; }
+  body { padding: 0; }
+  main { max-width: none; min-height: 100vh; box-shadow: none; border: 0; padding-block: 2.6rem; }
+}
 p, ul, ol { margin: 0 0 1.05em; }
 ul, ol { padding-inline-start: 1.5em; }
 blockquote { margin: 1.1em 0; padding-inline-start: .9em; border-inline-start: 2px solid #87957b; color: #4b5846; }
@@ -118,7 +148,7 @@ code { font-size: .88em; }
 @media print {
   :root, main { background: #fff; }
   body, main { margin: 0; padding: 0; }
-  main { max-width: none; border: 0; box-shadow: none; }
+  main { max-width: none; border: 0; outline: 0; box-shadow: none; }
   h1, h2, h3, h4, h5, h6 { break-after: avoid; }
 }
 `
@@ -131,6 +161,7 @@ export function renderLetter(markdown: string, options: { fontCss?: string; date
   const heading = /^#[ \t]+(.+)$/u.exec(lines[0] ?? '')
   if (heading) lines.shift()
   const title = heading?.[1] ?? letterName
+  const year = options.dateRange?.match(/\b\d{4}\b/gu)?.at(-1)
   const body = renderBlocks(lines)
   if (!body) throw new Error('DSH 没有生成来信正文')
 
@@ -148,11 +179,18 @@ ${embeddedFont(options.fontCss)}${style}
 <body>
 <main>
 <header>
+<svg class="postmark" viewBox="0 0 120 76" aria-hidden="true" stroke="currentColor" fill="none">
+  <path d="M1 30q10-6 22 0t23 0M1 36q10-6 22 0t23 0M1 42q10-6 22 0t23 0"/>
+  <circle cx="81" cy="37" r="34"/><circle cx="81" cy="37" r="31" stroke-dasharray="1 2"/>
+  <path d="M53 27h56M53 47h56M72 21l9-6 9 6M68 54q13 7 26 0"/>
+  <text x="81" y="42" font-size="14" text-anchor="middle" stroke="none" fill="currentColor">${year ?? '岁末'}</text>
+</svg>
 ${heading ? `<p class="label">${letterName}</p>\n` : ''}<h1>${inline(title)}</h1>
 ${options.dateRange ? `<p class="date-range">${escapeHtml(options.dateRange)}</p>\n` : ''}</header>
 <div class="letter-body">
 ${body}
 </div>
+<footer class="seal" aria-hidden="true"><span>冬安</span></footer>
 </main>
 </body>
 </html>

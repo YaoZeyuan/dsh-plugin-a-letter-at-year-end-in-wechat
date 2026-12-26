@@ -58,72 +58,58 @@ const clock = computed(() => [Math.floor(elapsed.value / 60), elapsed.value % 60
     <ol v-if="steps.length" class="steps" aria-label="写信步骤">
       <li v-for="(label, index) in steps" :key="label" :class="{ done: index < phase.index }"
         :aria-current="index === phase.index ? 'step' : undefined">
-        <span aria-hidden="true">
-          <svg v-if="index < phase.index" viewBox="0 0 16 16" width="15" height="15" fill="none">
-            <path d="m3 8 3.4 3.4L13 4.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
-          </svg>
-          <template v-else>{{ index + 1 }}</template>
-        </span>
         {{ label }}
       </li>
     </ol>
     <div class="line">
-      <strong data-task-stage role="status">{{ phase.text }}</strong>
-      <b v-if="measure">{{ measure.percent }}</b>
+      <span data-task-stage role="status">{{ phase.text }}</span>
+      <span v-if="measure" class="percent">{{ measure.percent }}</span>
     </div>
-    <progress class="progress" data-task-progress :aria-label="phase.text"
-      :max="measure?.total" :value="measure?.checked"></progress>
+    <progress v-if="measure" class="progress" data-task-progress :aria-label="phase.text"
+      :max="measure.total" :value="measure.checked"></progress>
     <div class="line timing">
-      <span>{{ measure?.label }}</span>
-      <span title="从本页显示此步骤起计时">已等待 {{ clock }}</span>
+      <span v-if="measure">{{ measure.label }}</span>
+      <span title="从本页显示此步骤起计时">当前耗时 {{ clock }}</span>
     </div>
   </div>
 </template>
 
 <style scoped>
-.process { max-width: 620px; margin: 36px auto 24px; }
-.steps { list-style: none; margin: 0 0 36px; padding: 0; display: flex; }
+.process { margin: 34px 0 20px; }
+.steps { list-style: none; margin: 0 0 32px; padding: 0; display: flex; }
 .steps li {
   position: relative;
   flex: 1;
   text-align: center;
   color: var(--muted);
-  font-size: 13px;
+  font-size: 14px;
 }
-.steps li:not(:first-child)::before {
+.steps li::before {
+  content: '';
+  display: block;
+  width: 10px;
+  height: 10px;
+  margin: 0 auto 13px;
+  background: #d7c6ae;
+  border-radius: 50%;
+}
+.steps li:not(:last-child)::after {
   content: '';
   position: absolute;
-  width: calc(100% - 36px);
-  left: calc(-50% + 18px);
-  top: 13px;
-  border-top: 1px solid var(--line);
+  width: calc(100% - 18px);
+  left: calc(50% + 9px);
+  top: 5px;
+  border-top: 1px solid #c7b295;
 }
-.steps li.done::before, .steps li[aria-current]::before { border-color: #c69c65; }
-.steps span {
-  display: grid;
-  place-items: center;
-  margin: 0 auto 9px;
-  width: 27px;
-  height: 27px;
-  border-radius: 50%;
-  border: 1px solid var(--line);
-  font-family: Georgia, serif;
-}
-.steps .done span { color: var(--accent); border-color: #c69c65; }
-.steps [aria-current] { color: var(--accent); font-weight: 600; }
-.steps [aria-current] span {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: #fff9e9;
-  box-shadow: 0 0 0 4px var(--tint);
-}
-.line { display: flex; align-items: baseline; justify-content: space-between; font-variant-numeric: tabular-nums; }
-.line strong { font: 600 20px/1.4 var(--heading); }
-.line b { color: var(--accent); }
-.progress { margin-block: 12px; }
-.timing { font-size: 13px; color: var(--muted); }
-@media (prefers-reduced-motion: reduce) {
-  .progress:indeterminate { appearance: none; background: var(--line); }
-  .progress:indeterminate::-webkit-progress-value { animation: none; }
-}
+.steps li.done::after { border-color: var(--accent); }
+.steps .done, .steps [aria-current] { color: var(--accent); }
+.steps .done::before, .steps [aria-current]::before { background: var(--accent); }
+.steps [aria-current]::before { box-shadow: 0 0 0 4px #9846322b; }
+.line { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-variant-numeric: tabular-nums; }
+.line [data-task-stage] { font: 400 20px/1.6 var(--heading); }
+.percent { color: var(--accent); }
+.progress { display: block; width: 100%; height: 4px; appearance: none; border: none; margin: 16px 0 0; }
+.progress::-webkit-progress-bar { background: #e8dccb; }
+.progress::-webkit-progress-value { background: var(--accent); }
+.timing { font-size: 13px; color: var(--muted); margin-top: 16px; }
 </style>

@@ -17,7 +17,9 @@ const route = useRoute()
 const router = useRouter()
 const previewConstruction = computed(() => route.query.preview === 'construction')
 const construction = computed(() => previewConstruction.value || state.value?.startSupported === false)
-const showBoot = computed(() => construction.value || !state.value?.running)
+const showBoot = computed(() => construction.value || !state.value?.running || route.name === 'boot')
+const openArchivesAfterConsent = ref(false)
+const initialVersion = ref<{ id: string; mode: 'quick' | 'free' }>()
 const shelf = ref<HTMLDialogElement>()
 const shelfOpen = ref(false)
 const shelfTab = ref<'materials' | 'letters' | 'tasks'>('materials')
@@ -41,7 +43,7 @@ const accountBusy = computed(() => picking.value || !!operation.value || !!state
 const busy = computed(() => accountBusy.value || rankingActive(state.value?.rank))
 const bootStatus = computed(() => {
   if (operation.value === 'start') return '正在等电脑微信回应…'
-  if (state.value) return '这一年，你过得还好吗？'
+  if (state.value) return ''
   return statusError.value ? '未能读取服务状态' : '正在检查服务状态'
 })
 
@@ -65,7 +67,25 @@ watch(state, snapshot => {
   }
 }, { flush: 'sync' })
 
-function openShelf(tab: typeof shelfTab.value) {
+async function enterDesk(materials = false) {
+  if (construction.value || !state.value || operation.value) return
+  if (!state.value.running && !await act({ kind: 'start' })) return
+  if (!state.value.running) return
+  openArchivesAfterConsent.value = materials && !state.value.verified
+  await router.push({ name: 'workspace' })
+  await nextTick()
+  if (materials && state.value.verified) openShelf('materials')
+  else if (!state.value.verified && state.value.sources.length === 1) beginPrepare()
+}
+
+function openLatest() {
+  const latest = state.value?.savedLetters[0]
+  if (!latest) return
+  openShelf('letters', { id: latest.id, mode: latest.hasLetter ? 'free' : 'quick' })
+}
+
+function openShelf(tab: typeof shelfTab.value, version?: typeof initialVersion.value) {
+  initialVersion.value = version
   shelfTab.value = tab
   shelfOpen.value = true
   shelf.value?.showModal()
@@ -76,9 +96,10 @@ async function detect() {
   await act({ kind: 'detect' })
 }
 
-watch(() => route.fullPath, () => { shelf.value?.close(); window.scrollTo(0, 0) })
-watch(() => !showBoot.value && route.name === 'boot', active => {
-  if (active) void router.replace({ name: 'workspace' })
+watch(() => route.fullPath, () => {
+  shelf.value?.close()
+  if (route.name === 'boot') openArchivesAfterConsent.value = false
+  window.scrollTo(0, 0)
 })
 
 watch(() => route.params.taskId, id => {
@@ -133,6 +154,10 @@ async function prepare(manifestText?: string) {
   }
   if (result.verified?.id !== id) return
   prepareDialog.value?.close()
+  if (openArchivesAfterConsent.value) {
+    openArchivesAfterConsent.value = false
+    openShelf('materials')
+  }
 }
 
 async function prepareFromFile(event: Event) {
@@ -241,21 +266,16 @@ async function onTaskAction(id: string, action: TaskAction) {
 
 <template>
   <main :class="showBoot ? 'boot-shell' : 'writing-desk'">
-    <header v-if="!embedded || !showBoot" class="topbar" :class="{ 'topbar-embedded': embedded }">
+    <div class="winter-scene" aria-hidden="true"></div>
+    <header v-if="!embedded || !showBoot || (state?.running && !construction)" class="topbar">
       <a v-if="!embedded" class="back-link" href="/">← 返回 DSH</a>
-      <template v-if="!showBoot">
-        <div class="brand">
-          <svg viewBox="0 0 28 24" aria-hidden="true"><rect x="2" y="5" width="24" height="16" rx="2"/><path d="m3 6 11 8 11-8M3 20l8-8m6 0 8 8"/></svg>
-          岁末来信
-        </div>
-        <span v-if="state?.verified" id="ready-account">{{ state.verified.label }}</span>
-        <nav class="desk-actions" aria-label="书桌">
-          <button v-if="state?.verified" id="logout" type="button" :disabled="busy" title="注销并删除本机保存的读取密钥" @click="logout">注销</button>
-          <button v-if="state?.verified" type="button" @click="openShelf('materials')">材料存档</button>
-          <button v-if="hasHistory || state?.verified" type="button" @click="openShelf('letters')">历史来信</button>
-          <button id="stop" title="停止服务" type="button" :disabled="!!operation || picking" @click="stop">结束本次服务</button>
-        </nav>
-      </template>
+      <nav v-if="state?.running && !construction" class="desk-actions" aria-label="本机服务">
+        <span v-if="state.verified" id="ready-account">{{ state.verified.label }}</span>
+        <button v-if="state.verified" id="logout" type="button" :disabled="busy" title="注销并删除本机保存的读取密钥" @click="logout">注销</button>
+        <button v-if="!showBoot && state.verified" id="archives" type="button" @click="openShelf('materials')">材料存档</button>
+        <button v-if="!showBoot" id="history" type="button" @click="openShelf('letters')">历史来信</button>
+        <button id="stop" title="停止服务" type="button" :disabled="!!operation || picking" @click="stop">结束本次服务</button>
+      </nav>
     </header>
     <p v-if="!showBoot && !prepareId && !shelf?.open && (statusError || error)" id="page-error" class="notice error" role="alert">
       {{ statusError || error }}
@@ -264,45 +284,36 @@ async function onTaskAction(id: string, action: TaskAction) {
       <component v-if="showBoot" :is="route.name === 'boot' ? Component : BootPanel" :status="bootStatus"
         :construction="construction" :error="previewConstruction ? '' : statusError || error" :has-history="hasHistory"
         :disabled="!state || !!operation" :can-retry="!state && !!statusError"
-        @start="act({ kind: 'start' })" @retry="refresh" @history="openShelf('letters')" />
-      <section v-else-if="state && !state.verified" class="arrival">
-        <AccountChoices v-model="chosenAccount" :sources="state.sources" :status="state.accountStatus"
-          :disabled="busy" :pending="!!operation || state.validating" :picking="picking" :embedded="embedded"
-          @prepare="beginPrepare" @retry="detect" @directory="selectDirectory" />
+        @start="enterDesk()" @archives="enterDesk(true)" @latest="openLatest"
+        @retry="refresh" @history="openShelf('letters')" />
+      <section v-else-if="state && !state.verified" class="workspace">
+        <article class="paper account-paper">
+          <RouterLink class="back-link" :to="{ name: 'boot' }">← 回到书桌</RouterLink>
+          <AccountChoices v-model="chosenAccount" :sources="state.sources" :status="state.accountStatus"
+            :disabled="busy" :pending="!!operation || state.validating" :picking="picking" :embedded="embedded"
+            @prepare="beginPrepare" @retry="detect" @directory="selectDirectory" />
+        </article>
       </section>
-      <div v-else-if="state?.verified && route.name !== 'boot'" id="workspace" class="workspace">
-        <article v-if="route.name === 'workspace'" class="paper">
-          <div class="letterhead">
-            <div>
-              <h1>给这一年的自己，写封信</h1>
-              <p>有些随口说过的话，回头再看，才发现值得写进信里。</p>
-            </div>
-            <svg viewBox="0 0 148 84" class="postmark" aria-hidden="true">
-              <g transform="rotate(-12 102 42)">
-                <circle cx="102" cy="42" r="38"/><circle cx="102" cy="42" r="33" stroke-dasharray="1 2.5"/>
-                <path d="M74 31h56M74 53h56M98 18l4 4 4-4m-4 4v5m-4 38 4-4 4 4m-4-4v-5"/>
-                <text x="103" y="48" text-anchor="middle">岁末</text>
-              </g>
-              <path v-for="y in [28,36,44,52]" :key="y" :transform="'translate(0 '+y+')'" d="M0 0c25-14 42 14 74 0"/>
-            </svg>
-          </div>
-          <button v-if="currentTask" type="button" class="bookmark" @click="visitTask(currentTask.id)">
-            <span>上一封信还在准备中</span><strong>查看进度 →</strong>
-          </button>
-          <button v-else-if="archives.length" type="button" class="bookmark" @click="openShelf('materials')">
-            <span>上次收集的材料还在，想接着写吗？</span><strong>查看 {{ archives.length }} 份存档 →</strong>
+      <div v-else-if="state?.verified" id="workspace" class="workspace">
+        <article v-if="route.name === 'workspace'" class="paper compose-paper">
+          <RouterLink class="back-link" :to="{ name: 'boot' }">← 回到书桌</RouterLink>
+          <button v-if="currentTask" type="button" class="text-link bookmark" @click="visitTask(currentTask.id)">
+            查看写信进度 →
           </button>
           <RankingPanel :key="state.verified.id" :rank="state.rank" :busy="busy" :requesting="operation === 'rank'"
             :quick-available="state.quickAvailable" :handoff-available="state.handoffAvailable"
-            @rank="act({ kind: 'rank', input: $event })" @export="exportGroups" @error="error = $event" />
+            @rank="act({ kind: 'rank', input: $event })" @export="exportGroups" @error="error = $event">
+            <template v-if="archives.length" #archives>
+              <button class="text-link" type="button" @click="openShelf('materials')">从存档继续</button>
+            </template>
+          </RankingPanel>
         </article>
-        <component v-else :is="Component" :tasks="state.tasks" :verified="true" :busy="busy"
+        <component v-else :is="Component" :tasks="state.tasks" :verified="true" :busy="busy" :recipient="state.verified.label"
           :submitting="!!operation" :handoff-available="state.handoffAvailable" :quick-available="state.quickAvailable"
           @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
       </div>
     </RouterView>
-
-    <dialog ref="shelf" class="shelf" aria-label="我的书架" @close="shelfOpen = false">
+    <dialog ref="shelf" class="shelf" aria-label="我的书架" @close="shelfOpen = false; initialVersion = undefined">
       <template v-if="shelfOpen && state">
         <div class="shelf-tabs">
           <button v-if="state.verified" :aria-pressed="shelfTab === 'materials'" @click="shelfTab = 'materials'">材料存档</button>
@@ -314,7 +325,7 @@ async function onTaskAction(id: string, action: TaskAction) {
         <ArchivesPanel v-if="shelfTab === 'materials' && state.verified" :archives="archives" :busy="busy"
           :quick-available="state.quickAvailable" :handoff-available="state.handoffAvailable"
           @folder="onTaskAction($event, 'folder')" @resume="resume" @remove="deleteArchive" />
-        <TasksPanel v-else :key="shelfTab" :tasks="shelfTab === 'tasks' ? state.tasks : state.savedLetters"
+        <TasksPanel v-else :key="shelfTab" :initial-version="initialVersion" :tasks="shelfTab === 'tasks' ? state.tasks : state.savedLetters"
           :verified="shelfTab === 'tasks' && !!state.verified" :history="shelfTab === 'letters'" :busy="busy"
           :submitting="!!operation" :handoff-available="state.handoffAvailable" :quick-available="state.quickAvailable"
           @select-task="shelf?.close()" @action="onTaskAction" @open-session="openSession" @refresh="refresh" />

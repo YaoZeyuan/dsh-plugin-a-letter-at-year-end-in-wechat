@@ -1,10 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, useId } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, useId } from 'vue'
 import { RouterLink } from 'vue-router'
 import type { TaskSummary } from '../../src/contracts.js'
 import { ROOT, taskActive, type TaskAction } from './api.js'
-import { dateTime } from './format.js'
+import { beijingDay, dateTime } from './format.js'
 import LetterSeal from './LetterSeal.vue'
+import PostalStamp from './PostalStamp.vue'
 import TaskProgress from './TaskProgress.vue'
 
 const props = defineProps<{
@@ -16,6 +17,8 @@ const props = defineProps<{
   quickAvailable?: boolean
   taskId?: string
   history?: boolean
+  recipient?: string
+  initialVersion?: LetterVersion
 }>()
 const emit = defineEmits<{
   action: [id: string, action: TaskAction]
@@ -26,7 +29,6 @@ const emit = defineEmits<{
 const detail = computed(() => !!props.taskId && !props.history)
 const visible = computed(() => detail.value ? props.tasks.filter(task => task.id === props.taskId) : props.tasks)
 const heading = useId()
-const previewHeading = useId()
 type WritingMode = 'quick' | 'free'
 type LetterVersion = { id: string; mode: WritingMode }
 const chosenModes = reactive<Record<string, WritingMode | undefined>>({})
@@ -84,53 +86,100 @@ function letterUrl(letter: LetterVersion, asDownload = false) {
   return ROOT + '/letters/' + encodeURIComponent(letter.id) + (query ? '?' + query : '')
 }
 
+const delivered = computed(() => {
+  const task = visible.value[0]
+  return detail.value && !!task && !taskActive(task) && versions(task).length > 0
+})
+
+function year(task: TaskSummary) {
+  const years = task.title.match(/\b\d{4}(?=-\d{2}-\d{2})/g)
+  if (years?.length) return years.at(-1)!
+  const created = new Date(task.createdAt)
+  return Number.isFinite(created.valueOf()) ? beijingDay.format(created).slice(0, 4) : ''
+}
+
+function title(task: TaskSummary) {
+  if (delivered.value) return props.recipient ? props.recipient + '，你的信到了。' : '你的信到了。'
+  if (task.archiveId && task.status === 'exporting') return '正在打开存档'
+  return labels[displayStatus(task)]
+}
+
+const seals = ref<InstanceType<typeof LetterSeal>[]>([])
+const opening = ref(false)
+const showOptions = ref(false)
+const compact = computed(() => delivered.value && !showOptions.value)
+
 async function openLetter(task: TaskSummary, mode: WritingMode) {
   const dialog = previewDialog.value
-  if (!dialog || dialog.open || preview.value) return
-  preview.value = { id: task.id, mode }
-  await nextTick()
-  if (dialog.isConnected) dialog.showModal()
+  if (!dialog || dialog.open || preview.value || opening.value) return
+  opening.value = true
+  try {
+    if (delivered.value) await seals.value[0]?.unseal()
+    if (!visible.value.some(item => item.id === task.id && versions(item).includes(mode))) return
+    preview.value = { id: task.id, mode }
+    await nextTick()
+    if (dialog.isConnected) dialog.showModal()
+  } finally {
+    opening.value = false
+  }
 }
+
+onMounted(() => {
+  const initial = props.initialVersion
+  if (!props.history || !initial) return
+  const task = visible.value.find(item => item.id === initial.id)
+  if (task) void openLetter(task, initial.mode)
+})
 </script>
 
 <template>
-  <section class="panel tasks" :class="{ detail }" :aria-labelledby="heading">
-    <div class="heading-row">
-      <h2 :id="heading">{{ history ? '历史来信' : detail ? '写给这一年的你' : '写信记录' }}</h2>
-      <RouterLink v-if="detail" class="text-link" :to="{ name: 'workspace' }">回到书桌</RouterLink>
-    </div>
-    <p v-if="!visible.length" class="empty">
+  <section class="tasks" :class="{ detail, delivered, paper: detail && !delivered }" :aria-labelledby="heading">
+    <RouterLink v-if="detail" class="text-link desk-return" :to="{ name: delivered ? 'boot' : 'workspace' }">
+      <span aria-hidden="true">←</span> 回到书桌
+    </RouterLink>
+    <template v-if="!detail">
+      <h2 :id="heading">{{ history ? '历史来信' : '写信记录' }}</h2>
+      <p v-if="history && visible.length" class="intro">有些话，隔一阵再读，会有新的意思。</p>
+    </template>
+    <p v-if="!visible.length" :id="detail ? heading : undefined" class="empty">
       {{ history ? '收到的信，会好好收在这里。' : detail ? '这里没有找到这封信，回到书桌再看看吧。' : '开始收集材料后，就能在这里查看进展。' }}
     </p>
     <ol v-else class="task-list">
       <li v-for="task in visible" :key="task.id" class="task">
-        <div class="task-heading">
-          <h3 data-task-title>
-            <RouterLink v-if="!detail && verified" :to="{ name: 'task', params: { taskId: task.id } }"
-              @click="emit('select-task')">
-              {{ task.title || '岁末来信' }} <span aria-hidden="true">›</span>
-            </RouterLink>
-            <template v-else>{{ task.title || '岁末来信' }}</template>
-          </h3>
-          <span class="task-status" data-task-status :data-status="displayStatus(task)">
-            {{ task.archiveId && task.status === 'exporting' ? '正在打开存档' : labels[displayStatus(task)] }}
+        <template v-if="detail">
+          <PostalStamp v-if="!delivered" :year="year(task)" />
+          <h2 :id="heading" data-task-status :data-status="displayStatus(task)">{{ title(task) }}</h2>
+        </template>
+        <span v-else class="year" aria-hidden="true">{{ year(task) }}</span>
+        <div class="metadata" :hidden="compact">
+          <div class="task-heading">
+            <h3 data-task-title>
+              <RouterLink v-if="!detail && verified" :to="{ name: 'task', params: { taskId: task.id } }"
+                @click="emit('select-task')">
+                {{ task.title || '岁末来信' }} <span aria-hidden="true">›</span>
+              </RouterLink>
+              <template v-else>{{ task.title || '岁末来信' }}</template>
+            </h3>
+            <span v-if="!detail && !history" class="task-status" data-task-status :data-status="displayStatus(task)">
+              {{ title(task) }}
+            </span>
+          </div>
+          <span class="task-time">
+            <time v-if="!detail" data-task-time :datetime="task.createdAt">{{ timestamp(task) }}</time>
+            <span v-if="task.groupCount"> · {{ task.groupCount }} 个会话</span>
           </span>
-        </div>
-        <div class="task-time">
-          <time data-task-time :datetime="task.createdAt">{{ timestamp(task) }}</time>
-          <span v-if="task.groupCount"> · {{ task.groupCount }} 个会话</span>
         </div>
 
         <template v-if="detail && verified && taskActive(task)">
           <TaskProgress :task="task" />
-          <div class="task-actions">
-            <button class="button quiet" data-task-cancel type="button"
+          <div class="task-actions cancellation">
+            <button class="text-link" data-task-cancel type="button"
               :disabled="submitting" @click="emit('action', task.id, 'cancel')">取消任务</button>
           </div>
         </template>
         <template v-else>
-          <fieldset v-if="detail && verified && (task.hasMaterials || (task.quick?.hasLetter && (task.hasLetter || task.sessionId)))"
-            class="writing-modes">
+          <fieldset :hidden="compact" v-if="detail && verified && (task.hasMaterials || (task.quick?.hasLetter && (task.hasLetter || task.sessionId)))"
+            class="writing-modes" :disabled="opening">
             <legend>写信模式</legend>
             <label v-for="kind in modes" :key="kind">
               <input type="radio" :name="'writing-mode-' + task.id" :checked="mode(task) === kind"
@@ -144,8 +193,8 @@ async function openLetter(task: TaskSummary, mode: WritingMode) {
             class="task-error" data-task-quick-error>{{ task.quick.error }}</p>
 
           <div v-if="detail && canGenerate(task)" class="invitation">
-            <p>{{ mode(task) === 'quick' ? '让 DSH 细读这份材料，写一封排好版的信。'
-              : '在 DSH 对话中写信。读完后，你还可以接着聊。' }}</p>
+            <p class="intro">{{ mode(task) === 'quick' ? '从收好的材料里，写一封给自己的信。'
+              : '另开一段 DSH 对话，一起慢慢改。' }}</p>
             <p>使用远程模型时，相关聊天内容可能会发送给模型提供方。</p>
             <template v-if="mode(task) === 'quick'">
               <button class="button" data-task-write type="button"
@@ -165,17 +214,17 @@ async function openLetter(task: TaskSummary, mode: WritingMode) {
           </div>
 
           <template v-for="version in versions(task)" :key="version">
-            <div v-if="detail" class="delivery">
-              <LetterSeal />
-              <p>有一封写给你的信</p>
-            </div>
+            <LetterSeal v-if="detail" ref="seals" @click="openLetter(task, version)" />
             <div class="task-actions delivery-actions">
-              <button class="button" :data-task-open="version === 'free' ? '' : undefined"
+              <button :class="detail ? 'cream' : 'text-link'" :data-task-open="version === 'free' ? '' : undefined"
                 :data-task-open-quick="version === 'quick' ? '' : undefined" type="button"
                 @click="openLetter(task, version)">
                 {{ detail ? '拆开来信' : '打开' + versionName(task, version) + '来信' }}
               </button>
-              <a class="text-link" :data-task-download="version === 'free' ? '' : undefined"
+              <button v-if="detail" type="button" class="text-link options" :aria-expanded="showOptions" @click="showOptions = !showOptions">
+                {{ showOptions ? '收起选项' : '更多选项' }}
+              </button>
+              <a class="text-link" :hidden="compact" :data-task-download="version === 'free' ? '' : undefined"
                 :data-task-download-quick="version === 'quick' ? '' : undefined"
                 :href="letterUrl({ id: task.id, mode: version }, true)" download="来信.html">
                 下载{{ detail ? '' : versionName(task, version) }} HTML
@@ -184,32 +233,36 @@ async function openLetter(task: TaskSummary, mode: WritingMode) {
           </template>
 
           <template v-if="task.sessionId && (!detail || mode(task) === 'free')">
-            <p v-if="detail && !task.hasLetter" class="invitation">
-              材料已送到 DSH。你可以回到对话，看看信写到哪里了。
-            </p>
+            <div v-if="detail && !task.hasLetter" class="invitation">
+              <p class="intro">这次，留一把椅子给你。</p>
+              <p>你可以在对话里补充一件往事，或请它换一种语气。来信保存好以后，回这里也能拆信。</p>
+            </div>
             <div class="task-actions">
-              <button class="button" :class="{ quiet: task.hasLetter || !detail }" data-task-session type="button"
+              <button :class="detail && !task.hasLetter ? 'button' : 'text-link'" data-task-session type="button"
                 @click="emit('open-session', task.sessionId)">打开 DSH 对话</button>
-              <button v-if="!task.hasLetter" class="button quiet" type="button" :disabled="submitting"
+              <button v-if="!task.hasLetter" class="text-link" type="button" :disabled="submitting"
                 @click="emit('refresh')">检查来信</button>
             </div>
           </template>
         </template>
 
-        <div v-if="verified && task.hasMaterials" class="task-actions">
-          <button class="button quiet" data-task-folder type="button"
+        <div v-if="verified && task.hasMaterials" class="task-actions" :hidden="compact">
+          <button class="text-link" data-task-folder type="button"
             :disabled="submitting" @click="emit('action', task.id, 'folder')">打开存档文件夹</button>
         </div>
       </li>
     </ol>
-    <dialog ref="previewDialog" class="letter-preview" :aria-labelledby="previewHeading" @close="preview = undefined">
+    <dialog ref="previewDialog" class="letter-preview" aria-label="来信预览" @close="preview = undefined">
       <template v-if="preview">
         <header class="letter-preview-header">
-          <h2 :id="previewHeading">来信预览</h2>
-          <div class="task-actions">
-            <a class="text-link" :href="letterUrl(preview, true)" download="来信.html">下载 HTML</a>
-            <button class="button quiet" type="button" autofocus @click="previewDialog?.close()">关闭预览</button>
-          </div>
+          <button class="text-link" aria-label="关闭预览" type="button" autofocus @click="previewDialog?.close()">
+            <span aria-hidden="true">←</span> {{ detail ? '返回信封' : history ? '返回历史来信' : '返回写信记录' }}
+          </button>
+          <a class="text-link" :href="letterUrl(preview, true)" download="来信.html">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"
+              stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+            保存这封信
+          </a>
         </header>
         <iframe :src="letterUrl(preview)" title="岁末来信 HTML" sandbox="" referrerpolicy="no-referrer"></iframe>
       </template>
@@ -218,74 +271,104 @@ async function openLetter(task: TaskSummary, mode: WritingMode) {
 </template>
 
 <style scoped>
+.tasks:not(.detail) { padding: clamp(20px, 4vw, 36px); }
+.tasks:not(.detail) h2 { margin: 0; }
+.intro { margin: 10px 0 0; color: #5a4737; font: 400 19px/1.8 var(--heading); }
+.empty { margin-top: 28px; }
 .task-list { list-style: none; margin: 0; padding: 0; }
-.task { border-top: 1px solid var(--line); padding: 18px 0; }
+.tasks:not(.detail) .task-list { margin-top: 24px; }
+.tasks:not(.detail) .task {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px clamp(12px, 2vw, 24px);
+  border-top: 1px solid var(--line);
+  padding: 19px 0;
+}
 .task:last-child { padding-bottom: 0; }
-.task-heading {
+.year { font: italic 27px/1.3 Georgia, serif; color: var(--accent); }
+.tasks:not(.detail) .task-actions { grid-column: 2; margin: 0; }
+.task-heading, .task-actions {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 6px 10px;
+  gap: 6px 12px;
 }
-.task h3 { margin: 0; font: 600 16px/1.5 var(--heading); overflow-wrap: anywhere; }
+.task h3 { margin: 0; font: 400 21px/1.5 var(--heading); overflow-wrap: anywhere; }
 .task-heading a { text-decoration: none; }
 .task-heading a:hover { text-decoration: underline; }
 .task-status { color: var(--accent); font-size: 13px; }
-.task-status[data-status="failed"] { color: var(--danger); }
-.task-time { color: var(--muted); font-size: 13px; display: block; margin-top: 5px; }
-.task-error { color: var(--danger); font-size: 14px; overflow-wrap: anywhere; }
-.task-actions { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-block-start: 10px; }
-.task-actions .button { min-height: 36px; padding: 6px 12px; }
-.detail .task-actions { justify-content: center; }
-.detail .task h3 { font-size: 19px; }
-.detail .delivery-actions { margin-block: 20px 28px; }
-.detail .delivery-actions .button { min-height: 44px; padding-inline: 26px; }
-.delivery { text-align: center; margin-top: 28px; }
-.delivery p { margin: 0; font: 600 clamp(23px, 3vw, 30px)/1.5 var(--heading); letter-spacing: .08em; }
-.invitation { text-align: center; color: var(--muted); margin: 28px auto 20px; line-height: 1.7; font-size: 15px; }
+[data-status="failed"], .task-error { color: var(--danger); }
+.task-error { font-size: 14px; overflow-wrap: anywhere; }
+.task-time { color: var(--muted); font-size: 13px; }
+.task-actions { justify-content: flex-start; align-items: center; gap: 6px 22px; margin-top: 16px; }
+.desk-return { text-decoration: none; }
+.detail .metadata { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px; }
+.detail .task h3, .detail .task-time { font: 14px/1.8 var(--ui); color: var(--muted); }
+.cancellation { border-top: 1px solid var(--line); padding-top: 20px; }
+.invitation { color: var(--muted); line-height: 1.8; font-size: 14px; }
+.invitation p { margin: 6px 0 14px; }
 .writing-modes {
   display: flex;
   flex-wrap: wrap;
   gap: 8px 20px;
-  width: fit-content;
   min-width: 0;
-  margin: 24px auto;
-  padding: 0;
-  border: none;
+  margin: 18px 0;
+  padding: 16px 0 0;
+  border: 0;
+  border-top: 1px solid var(--line);
 }
 .writing-modes legend { position: absolute; clip-path: inset(50%); }
 .writing-modes label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 14px; }
 .writing-modes input { accent-color: var(--accent); margin: 0; }
-.writing-modes label:has(:checked) { font-weight: 600; color: var(--accent); }
+.writing-modes label:has(:checked) { color: var(--accent); }
+
+.delivered {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin: auto;
+  color: #fff0d1;
+  text-shadow: 0 1px 8px #0c1527;
+  text-align: center;
+}
+.delivered h2 { margin: 0; color: inherit; }
+.delivered .task { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 0 18px; }
+.delivered .task > h2, .delivered .delivery-actions { width: 100%; }
+.delivered .task-actions { justify-content: center; margin-top: 8px; }
+.delivered .delivery-actions { flex-direction: column; gap: 14px; margin: 0; }
+.delivered .metadata, .delivered .writing-modes { order: 1; margin: 8px 0 0; padding: 0; border: 0; }
+.delivered .metadata { justify-content: center; }
+.delivered .desk-return { order: 2; margin-top: 6px; }
+.delivered .text-link, .delivered .task h3, .delivered .task-time, .delivered .writing-modes label:has(:checked) {
+  color: inherit;
+  text-shadow: 0 1px 4px #0f111e;
+}
+.delivered .writing-modes label:has(:checked) { text-decoration: underline; text-underline-offset: 4px; }
+.delivered .options { font-size: 14px; }
+.delivered .task > h2 { overflow-wrap: anywhere; }
 .letter-preview {
-  width: min(980px, calc(100% - 24px));
-  height: calc(100% - 24px);
+  width: min(840px, calc(100% - 24px));
+  height: 94dvh;
   max-width: none;
   max-height: none;
   padding: 0;
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--panel);
-  color: var(--ink);
+  margin: auto;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
   overflow: hidden;
 }
 .letter-preview[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
-.letter-preview::backdrop { background: rgb(47 28 16 / 48%); }
-.letter-preview-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 10px 16px;
-}
-.letter-preview-header .task-actions { margin: 0; }
-.letter-preview iframe { width: 100%; height: 100%; border: 0; border-top: 1px solid var(--line); }
+.letter-preview::backdrop { background: linear-gradient(#0c182593, #0c182593), var(--scene) center / cover no-repeat #142435; }
+.letter-preview-header { display: flex; justify-content: space-between; gap: 12px; padding: 6px 5px 16px; }
+.letter-preview-header .text-link { color: #fff4dd; text-shadow: 0 2px 6px #1a1715; font-size: 15px; }
+.letter-preview iframe { width: 100%; height: 100%; border: 0; background: var(--panel); border-radius: 3px; }
 @media (prefers-reduced-motion: no-preference) {
-  .detail, .delivery p, .letter-preview[open] { animation: arrive .32s ease-out both; }
-  @keyframes arrive {
-    from { opacity: 0; transform: translateY(6px); }
-  }
+  .delivered, .letter-preview[open] { animation: unfold .32s ease-out both; }
+}
+@keyframes unfold {
+  from { opacity: 0; transform: translateY(8px); }
 }
 </style>

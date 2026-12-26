@@ -219,7 +219,7 @@ function exportGroups(write?: WritingMode) {
             {{ mode === 'quick' ? '当前 DSH 暂时无法使用快速模式。' : '当前 DSH 暂时无法打开写信对话。' }}你可以先收集材料。
           </template>
           <template v-else>
-            材料会留在这台电脑上。{{ mode === 'quick' ? '随后自动交给模型写信。' : '随后在 DSH 打开新对话。' }}
+            材料会留在这台电脑上。{{ mode === 'quick' ? '随后自动整理材料并写信。' : '随后在 DSH 打开新对话。' }}
           </template>
         </p>
         <div class="actions row">
@@ -284,7 +284,7 @@ function exportGroups(write?: WritingMode) {
       </dl>
       <div id="model-notice">
         <p>你选的聊天记录会保存在这台电脑上，其中也可能有对方或群友说过的话。</p>
-        <p v-if="mode === 'quick'">收集完成后，DSH 默认模型会分批阅读材料并写信。若届时读不到模型的输出上限，会改用 DSH 对话。</p>
+        <p v-if="mode === 'quick'">收集完成后，DSH 默认模型会细读、回查并整理片段，然后自动写信。若开始取材时读不到模型的输出上限，会改用 DSH 对话直接写信。</p>
         <p v-else>收集完成后，会自动打开一段新的 DSH 对话，由 DSH 阅读材料并写信。你可以在对话中补充细节、继续修改。</p>
         <p>如果你使用远程模型，参与写信的内容可能会发送给模型提供方。</p>
       </div>

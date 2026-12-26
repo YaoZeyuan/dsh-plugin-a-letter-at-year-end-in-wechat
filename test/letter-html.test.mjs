@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { renderLetter } from '../dist/letter-html.js'
+import { renderLetter, withQuickSignature } from '../dist/letter-html.js'
 
 test('renders Markdown in the fixed letter template and escapes model text and metadata', () => {
   const markdown = '```markdown\n# 给这一年的你\n\n## 记得这件事\n\n你好，**辛苦了**。\n\n' +
@@ -35,4 +35,44 @@ test('embeds vetted font faces for offline viewing and ignores extra CSS', () =>
 
 test('rejects a letter containing only a title', () => {
   assert.throws(() => renderLetter('# 给这一年的你'), /没有生成来信正文/u)
+})
+
+const writtenAt = new Date('2026-12-25T16:01:00Z')
+
+test('signs in Beijing time next to the winter seal, independent of the selected year', () => {
+  const html = renderLetter('给你的一封信。', { writtenAt, dateRange: '2024-01-01 至 2024-12-31' })
+  assert.match(html, /<div class="author">我<\/div><time>二〇二六年十二月二十六日<\/time>/u)
+  assert.match(html, /2024<\/text>/u)
+  assert.equal(html.match(/冬安/gu)?.length, 1)
+  assert.equal(withQuickSignature(html, new Date()), html)
+  const january = renderLetter('正文', { writtenAt: new Date('2026-12-31T16:00Z') })
+  assert.match(january, /二〇二七年一月一日/u)
+})
+
+test('preserves existing closing lines once and fills only missing parts', () => {
+  for (const suffix of ['**我**', '我\n二〇二六年十二月二十六日', '二〇二六年十二月二十六日']) {
+    const html = renderLetter('见字如面\n' + suffix, { writtenAt })
+    assert.equal(html.match(/我/gu)?.length, 1)
+    assert.equal(html.match(/二〇二六年十二月二十六日/gu)?.length, 1)
+    assert.match(html, /<p>见字如面<\/p>/u)
+  }
+  const custom = renderLetter('晚安。\n\n——你的老朋友\n\n2025年11月30日', { writtenAt })
+  assert.match(custom, /<div class="author">——你的老朋友<\/div><time>2025年11月30日<\/time>/u)
+  assert.doesNotMatch(custom, /二〇二六年/u)
+  assert.match(renderLetter('正文\n\n> 我', { writtenAt }), /<blockquote>我<\/blockquote>/u)
+})
+
+test('only upgrades the old quick template and never modifies an unrelated letter', () => {
+  const old = '<html><head><style></style></head><body><main><header><svg class="postmark"></svg></header>' +
+    '<div class="letter-body">\n<p>原文 &lt;script&gt;</p>\n</div>\n' +
+    '<footer class="seal" aria-hidden="true"><span>冬安</span></footer>\n</main></body></html>'
+  const upgraded = withQuickSignature(old, writtenAt)
+  assert.match(upgraded, /原文 &lt;script&gt;/u)
+  assert.match(upgraded, /<div class="author">我<\/div><time>二〇二六年十二月二十六日<\/time>/u)
+  assert.equal(withQuickSignature(upgraded, new Date()), upgraded)
+  const signed = old.replace('</p>', '</p><p>我</p><p>2025年1月1日</p>')
+  assert.equal(withQuickSignature(signed, writtenAt), signed)
+  const other = old.replace('postmark', 'other')
+  assert.equal(withQuickSignature(other, writtenAt), other)
+  assert.equal(withQuickSignature('<html></html>', writtenAt), '<html></html>')
 })

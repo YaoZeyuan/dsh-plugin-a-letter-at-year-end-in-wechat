@@ -15,20 +15,22 @@ const phase = computed(() => {
       progress, unit: writing ? '条消息' : '个会话' }
   }
   if (quick?.status === 'writing') {
-    if (quick.stage === 'rendering') return { index: 3, text: '正在排版并保存来信' }
-    if (quick.stage === 'writing') return { index: 2, text: '正在为你写信' }
-    const merging = quick.stage === 'merging'
-    const round = merging && quick.progress?.round ? ` · 第 ${quick.progress.round} 轮` : ''
-    return { index: 1, text: merging ? '正在整理读过的片段' + round : '正在细读你说过的话',
-      progress: quick.progress, unit: merging ? '组笔记' : '批材料' }
+    const progress = quick.progress
+    const round = progress?.round ? ` · 第 ${progress.round} 轮` : ''
+    if (quick.stage === 'rendering') return { index: 5, text: '正在排版并保存来信' }
+    if (quick.stage === 'writing') return { index: 4, text: '正在为你写信' }
+    if (quick.stage === 'merging') return { index: 3, text: '正在选出值得重提的时刻' + round, progress, unit: '组笔记' }
+    if (quick.stage === 'researching') return { index: 2, text: '正在回看原话和后来的回应' + round, progress, unit: '项' }
+    return { index: 1, text: '正在细读你说过的话', progress, unit: '批材料' }
   }
   return { index: 1, text: '正在提交到 DSH 对话' }
 })
 const active = computed(() => props.task.quick?.status === 'writing' ? props.task.quick.progress?.active : undefined)
 const steps = computed(() => {
   const start = props.task.archiveId ? '打开存档' : '收集材料'
-  if (props.task.quick?.status === 'writing' || (props.task.status === 'exporting' && props.task.mode === 'quick')) {
-    return [start, '阅读与摘记', '写信', '排版与保存']
+  if (props.task.quick?.status === 'writing' ||
+      (props.task.status === 'exporting' && props.task.mode === 'quick')) {
+    return [start, '细读', '回查', '选材', '写信', '排版']
   }
   return props.task.mode === 'free' || props.task.status === 'writing' ? [start, '提交 DSH'] : []
 })
@@ -49,7 +51,6 @@ const measure = computed(() => {
   }
 })
 
-// Reading and merging can interleave. Their shared step keeps one clock.
 const elapsed = ref(0)
 watch(() => phase.value.index, (_, __, cleanup) => {
   const start = performance.now()
@@ -76,7 +77,7 @@ const clock = computed(() => [Math.floor(elapsed.value / 60), elapsed.value % 60
     <progress v-if="measure" class="progress" data-task-progress :aria-label="phase.text"
       :max="measure.total" :value="measure.processed" :aria-valuetext="measure.label"></progress>
     <div class="line timing">
-      <span v-if="measure">{{ measure.label }}<template v-if="active"> · 并行处理中 {{ active }} 项</template></span>
+      <span v-if="measure || active">{{ measure?.label }}<template v-if="active">{{ measure ? ' · ' : '' }}并行处理中 {{ active }} 项</template></span>
       <span title="从本页显示此步骤起计时">当前耗时 {{ clock }}</span>
     </div>
   </div>
@@ -91,6 +92,11 @@ const clock = computed(() => [Math.floor(elapsed.value / 60), elapsed.value % 60
   text-align: center;
   color: var(--muted);
   font-size: 14px;
+}
+.steps li:first-child { flex: 1.45; }
+@media (max-width: 540px) {
+  .steps li { font-size: 12px; }
+  .steps li:first-child { flex: 1.8; }
 }
 .steps li::before {
   content: '';

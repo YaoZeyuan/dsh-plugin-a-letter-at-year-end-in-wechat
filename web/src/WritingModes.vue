@@ -32,7 +32,7 @@ watch(() => props.quickAvailable, available => {
       <span>
         <strong>快速模式</strong>
         <span :id="id + '-quick'">{{ quickAvailable === true
-          ? '分批读完，整理成信。你可以在这里看进度、拆信。'
+          ? '找出值得回看的片段，再自动写成一封信。'
           : quickUnavailableReason || '暂时读不到当前模型的输出上限，快速模式不可用。' }}</span>
       </span>
     </label>

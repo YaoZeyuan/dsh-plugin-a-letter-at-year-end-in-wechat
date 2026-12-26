@@ -166,7 +166,7 @@ test('the full serialized input including escaping and instructions fits 30%, wi
   assert.ok(calls.length >= 4)
   assert.ok(calls.every(c => c.size <= 76800 && c.opts.maxTokens === undefined))
   assert.ok(calls.some(c => c.size > 76740))
-  assert.ok(calls.every(c => c.opts.reasoningEffort === (c.label === '写信' ? 'high' : 'off')))
+  assert.ok(calls.every(c => c.opts.reasoningEffort === 'high'))
   const parts = calls.flatMap(x => x.input.聊天材料 || []).sort((a,b) => a.byteOffset - b.byteOffset)
   assert.equal(parts.map(x => x.text).join(''), text)
 })
@@ -269,24 +269,24 @@ test('quota blocks immediately, a single rate limit backs off before retry', asy
   assert.equal(quota.calls.length, 1)
 })
 
-test('a merge that alternates between two sizes stops after one failed compression', async t => {
+test('a merge that alternates between two sizes stops after one unsuccessful selection', async t => {
   const { directory } = await makeExport(t, '短句')
   const { ctx, calls } = scripted(8192, ({ label, opts }) => ({
-    text: label === '摘记' || opts.system.includes('三分之一') ? '甲'.repeat(2000) : '乙'.repeat(2100),
+    text: label === '摘记' || opts.system.includes('只选最值得写的一件事') ? '甲'.repeat(2000) : '乙'.repeat(2100),
   }))
   const signal = AbortSignal.timeout(5000)
   await assert.rejects(generateLetter(ctx, { directory, signal }), /过长/u)
   assert.equal(calls.length, 3)
 })
 
-test('unsupported quotations are replaced with a single bounded paraphrase pass', async t => {
+test('only a quote-only draft gets a single bounded paraphrase pass', async t => {
   const { directory } = await makeExport(t, '第一行')
   const { ctx, calls } = scripted(8192, ({ label, opts }) => {
     if (label === '摘记') return { text: '已阅读〔1:1〕' }
-    if (opts.system.includes('转述内容')) return { text: '简短的一封信。' }
+    if (opts.system.includes('全篇用自己的话转述')) return { text: '你说起了写这段话的日子。' }
     return { text: '你说“没有出现的原文。”〔1:1〕' }
   })
-  assert.equal(await generateLetter(ctx, { directory }), '简短的一封信。')
+  assert.equal(await generateLetter(ctx, { directory }), '你说起了写这段话的日子。')
   assert.equal(calls.length, 3)
   assert.ok(calls.every(c => c.size <= 2457))
 })
@@ -320,6 +320,68 @@ test('a failed reading preserves all successful batches and resumes only missing
   await generateLetter(second.ctx, { directory, notesDirectory })
   assert.equal(second.calls.filter(x => x.label === '摘记').length, 1)
   assert.equal(second.calls[0].input.聊天材料[0].byteOffset, 0)
+})
+
+const streamTimeout = {
+  reason: { kind: 'error', failure: { code: 'TIMEOUT' } },
+  text: '到超时时还没写完的回复',
+}
+
+test('three stream timeouts omit one reading range, keep other notes and retry the missing range on a new run', async t => {
+  const { directory } = await makeExport(t, '超时范围\n' + '春天\n'.repeat(900))
+  const notesDirectory = join(directory, '快速版', '阅读笔记')
+  const progress = []
+  const input = { directory, notesDirectory, onProgress: item => progress.push(item) }
+  const first = scripted(8192, ({ label, input }) => {
+    if (label === '摘记' && input.聊天材料[0].byteOffset === 0) return streamTimeout
+    return { text: label === '写信' ? '用成功阅读的部分写完。' : '已读完这一段' }
+  })
+  assert.equal(await generateLetter(first.ctx, input), '用成功阅读的部分写完。')
+  const stalled = first.calls.filter(c => c.input.聊天材料?.[0].byteOffset === 0)
+  assert.equal(stalled.length, 3)
+  assert.ok(stalled.every(c => JSON.stringify(c.input) === JSON.stringify(stalled[0].input)))
+  const reading = progress.filter(item => item.stage === 'reading').at(-1)
+  assert.deepEqual(reading.gaps.batches, [1])
+  assert.equal(reading.gaps.timeoutFragments, 1)
+  assert.equal(reading.gaps.characters, [...stalled[0].input.聊天材料[0].text].length)
+  const draft = first.calls.at(-1).input
+  assert.equal(draft.未能读取的片段数, 1)
+  assert.doesNotMatch(JSON.stringify(draft), /还没写完的回复|超时范围/u)
+  const logs = (await readdir(notesDirectory)).filter(name => name.endsWith('.jsonl'))
+  const rows = (await readFile(join(notesDirectory, logs[0]), 'utf8')).trim().split('\n').map(JSON.parse)
+  assert.deepEqual(rows.filter(row => row.batch === 'r1' && row.outcome === 'timeout').map(row => row.attempt), [1, 2, 3])
+  assert.equal(rows.find(row => row.batch === 'r1' && row.action === 'skip')?.cause, 'timeout')
+  const { readingIndex } = await import('../dist/reading-index.js')
+  const index = await readingIndex(join(directory, '快速版'))
+  assert.match(index, /r1 · .*超时.*补读/u)
+  assert.doesNotMatch(index, /r1 · 略过，不补读/u)
+
+  const resumed = scripted(8192, () => ({ text: '完成' }))
+  await generateLetter(resumed.ctx, input)
+  const reruns = resumed.calls.filter(c => c.label === '摘记')
+  assert.equal(reruns.length, 1)
+  assert.equal(reruns[0].input.聊天材料[0].byteOffset, 0)
+})
+
+test('optional selection timeouts fall back to existing notes and final writing timeouts preserve the saved materials', async t => {
+  const { directory } = await makeExport(t, [
+    '本人：本人', '--- 2026-01-02 ---', '本人 11:22:01:', '我想把旧书修好。',
+    '--- 2026-08-02 ---', '本人 11:22:02:', '这本旧书终于修好了。',
+  ].join('\n'))
+  const { ctx, calls } = scripted(256000, ({ label, input }) => {
+    if (label === '写信' || input.取材任务 === '确定写信材料' || input.取材任务?.startsWith('跨月')) return streamTimeout
+    return { text: '本人一直在修书〔1:3〕\n回查词：旧书' }
+  })
+  let checkpoint
+  await assert.rejects(generateLetter(ctx, { directory, onMaterials: async materials => { checkpoint = materials } }),
+    /写信.*模型响应超时/u)
+  assert.ok(checkpoint.notes.some(note => note.includes('一直在修书')))
+  assert.equal(calls.filter(c => c.input.取材任务 === '确定写信材料').length, 3)
+  assert.equal(calls.filter(c => c.label === '写信').length, 3)
+  assert.ok(calls.filter(c => c.label === '写信').every(c => c.input.摘记.join() === checkpoint.notes.join()))
+  const resumed = scripted(256000, () => ({ text: '继续写完的信。' }))
+  assert.equal(await generateLetter(resumed.ctx, { directory, savedMaterials: checkpoint }), '继续写完的信。')
+  assert.deepEqual(resumed.calls.map(c => c.label), ['写信'])
 })
 
 const refusal = {
@@ -390,7 +452,7 @@ test('splitting a multi-file batch retains source numbers, line boundaries and d
   assert.equal(pieces[2].byteOffset, Buffer.byteLength(pieces[1].text))
 })
 
-test('only an explicit reading refusal can omit material, never a transport error, failed preparation or refusal to draft', async t => {
+test('transport errors, failed preparation and refusal to draft do not silently omit material', async t => {
   const { directory } = await makeExport(t, '片段'.repeat(800))
   const temporary = scripted(256000, (_, calls) => calls.length === 1
     ? { reason: { kind: 'error', failure: { code: 'TRANSPORT' } } } : {})
@@ -410,4 +472,186 @@ test('only an explicit reading refusal can omit material, never a transport erro
   const final = scripted(256000, ({ label }) => label === '写信' ? refusal : {})
   await assert.rejects(generateLetter(final.ctx, { directory }), /写信.*拒绝/u)
   assert.equal(final.calls.length, 2)
+})
+
+test('omit an unsupported sentence locally and keep the personal invitation and verified paragraphs', async t => {
+  const { directory } = await makeExport(t, '回家。\n')
+  const letter = '# 收信人\n\n你好，\n\n去年你说“回家。”〔1:1〕\n\n还说“未核实的话”。\n\n愿你慢慢走。'
+  const { ctx, calls } = scripted(256000, ({ label }) => {
+    if (label === '摘记') return { text: '回家。〔1:1〕' }
+    return { text: letter }
+  })
+  const result = await generateLetter(ctx, { directory, dateRange: '2025-02-01 至 2026-01-31' })
+  assert.equal(result, letter.replace('〔1:1〕', '').replace('还说“未核实的话”。\n\n', ''))
+  assert.equal(calls.length, 2)
+  for (const call of calls.slice(1)) {
+    assert.match(call.opts.system, /^2026年快要结束了，请给我写一封信吧。/u)
+    assert.match(call.opts.system, /至于写什么、怎么写、写多长，都由你决定。/u)
+    assert.doesNotMatch(call.opts.system, /简短|短信/u)
+  }
+  assert.match(calls[1].opts.system, /别替任何一方裁判/u)
+})
+
+test('a token-limit recovery retains the requested year, tone, and freedom to choose length', async t => {
+  const { directory } = await makeExport(t, '寒假。')
+  const { ctx, calls } = scripted(8192, (_, list) => list.length === 2
+    ? { reason: { kind: 'max-tokens' }, text: '半份草稿' } : { text: '写完的信。' })
+  assert.equal(await generateLetter(ctx, { directory, dateRange: '2024-01-01 至 2024-12-31' }), '写完的信。')
+  assert.equal(calls.length, 3)
+  assert.ok(calls.slice(1).every(c => c.opts.system.startsWith('2024年快要结束了') &&
+    c.opts.system.includes('至于写什么、怎么写、写多长，都由你决定。') && !c.opts.system.includes('简短')))
+})
+
+
+test('the workflow compares months, saves selected material and writes from it without a second request', async t => {
+  const { directory, chats } = await makeExport(t, [
+    '会话 · 群聊 · 读书群', '本人：我自己', '--- 2026-01-01 ---',
+    '我自己 01:02:03:', '我想把旧书修好。', '', '小林 01:03:00:', '那我去拿浆糊。', '> 我自己：我想把旧书修好。',
+    '--- 中间有未导出的消息 · 以下为本人发言窗口 ---', '--- 2026-08-07 ---',
+    '我自己 10:12:00:', '旧书已经在架子上了。', '', '--- 2026-12-24 ---',
+    '我自己 21:09:08:', '又收到一本旧书，两个人总算都学会了。'
+  ].join('\r\n'))
+  const notesDirectory = join(directory, '快速版', '阅读笔记')
+  const progress = []
+  let snapshot
+  const { ctx, calls } = scripted(256000, ({ label, input, opts }) => {
+    if (label === '写信') {
+      assert.ok(snapshot, '发起写信前应等材料保存完成')
+      assert.deepEqual(input.核对原文, snapshot.evidence)
+      assert.deepEqual(input.摘记, snapshot.notes)
+      return { text: '你曾说“我想把旧书修好。”〔1:4〕' }
+    }
+    if (label === '摘记') {
+      assert.match(input.聊天材料[0].text, /〔1:4〕我自己 01:02:03:/u)
+      return { text: '元旦，想修旧书〔1:4〕\n回查词：旧书' }
+    }
+    if (input.取材任务.startsWith('跨月')) {
+      assert.match(JSON.stringify(input.摘记), /2026-01-01[\s\S]+2026-08-07[\s\S]+2026-12-24/u)
+      return { text: '从修一本书到两个人都会修〔1:4〕〔1:16〕' }
+    }
+    if (input.取材任务 === '确定写信材料') {
+      assert.ok(input.摘记.some(item => item.includes('到两个人都会修')))
+      assert.match(opts.system, /主线/u)
+      return { text: '## 两个人的旧书\n年初〔1:4〕，年末〔1:16〕。' }
+    }
+    return { text: '一月有朋友帮忙〔1:7〕' }
+  })
+  const input = { directory, notesDirectory, onProgress: e => progress.push(e) }
+  const letter = await generateLetter(ctx, {
+    ...input,
+    onMaterials: async materials => {
+      assert.ok(!calls.some(c => c.label === '写信'))
+      assert.ok(progress.some(e => e.stage === 'researching' && e.total > 0 && e.checked === e.total))
+      assert.ok(!progress.some(e => e.stage === 'writing'))
+      assert.match(materials.evidence['1:4'], /小林[\s\S]*浆糊/u)
+      assert.doesNotMatch(materials.evidence['1:4'], /架子上/u)
+      assert.match(materials.evidence['1:16'], /都学会了/u)
+      const candidates = JSON.parse(await readFile(join(notesDirectory, '候选原话.json'), 'utf8'))
+      assert.ok(candidates.some(x => x.line === 12 && x.text.includes('架子')))
+      snapshot = materials
+    },
+  })
+  assert.equal(letter, '你曾说“我想把旧书修好。”')
+  assert.ok(progress.some(e => e.stage === 'writing' && e.checked === e.total))
+  assert.equal(calls.filter(c => c.label === '写信').length, 1)
+  const before = calls.length
+  await writeFile(join(chats, '读书群.txt'), '恢复写信后不应重读此内容')
+  assert.equal(await generateLetter(ctx, { ...input, savedMaterials: snapshot }), letter)
+  assert.equal(calls.length, before + 1)
+  assert.ok(calls.every(c => c.size <= 76800 && c.opts.reasoningEffort === 'high'))
+  const { readingIndex } = await import('../dist/reading-index.js')
+  assert.match(await readingIndex(join(directory, '快速版')), /阅读笔记\//u)
+})
+
+test('an unmarked first reading still gets an independent pass, linked excerpts and no made-up positions', async t => {
+  const { directory } = await makeExport(t, '--- 2026-08-01 ---\n本人 01:01:01:\n我小时候想去的地方，后来终于去了。')
+  const { ctx, calls } = scripted(8192, ({ input, label }) => ({
+    text: label === '写信' ? '写完了。' : input.取材任务 === '确定写信材料' ? '后来终于去了〔99:1〕' : '今天出门了',
+  }))
+  let snapshot
+  const result = await generateLetter(ctx, { directory, onMaterials: async materials => { snapshot = materials } })
+  assert.equal(result, '写完了。')
+  assert.deepEqual(snapshot.notes, ['后来终于去了'])
+  assert.match(snapshot.evidence['1:2'], /我小时候/u)
+  assert.ok(calls.some(c => c.input.取材任务?.startsWith('回查') && c.input.摘记[0].includes('〔1:2〕')))
+  assert.ok(calls.every(c => c.size <= 2457))
+})
+
+test('a large, fully structured export uses bounded selection and cached inquiry passes', async t => {
+  const { directory } = await makeExport(t, Array.from({length: 12}, (_, month) =>
+    '--- 2026-' + String(month + 1).padStart(2, '0') + '-02 ---\n' +
+      Array.from({length: 12}, (_, i) => '本人 11:22:' + String(i).padStart(2, '0') + ':\n' +
+       '我原本想去那里。天气🌷\n' + '很久以前的一件小事。'.repeat(12)).join('\n')).join('\n'))
+  const notesDirectory = join(directory, '快速版', '阅读笔记')
+  const { calls, ctx } = scripted(8192, ({ input, label }) => {
+    if (label === '写信') return { text: '写完了。' }
+    if (input.取材任务 === '提名整段') return { text: '【候选1】' }
+    if (input.取材任务 === '确定写信材料') return { text: '一年里几次提起。〔1:2〕' }
+    return { text: '保留这句话〔1:2〕\n' + '一句具体的想法'.repeat(26) }
+  })
+  const snapshots = []
+  const input = { directory, notesDirectory, onMaterials: async materials => { snapshots.push(materials) } }
+  assert.equal(await generateLetter(ctx, input), '写完了。')
+  assert.ok(calls.some(x => x.input.取材任务 === '提名整段'))
+  assert.ok(calls.some(x => x.input.取材任务 === '确定写信材料'))
+  assert.equal(snapshots.length, 1)
+  assert.ok(snapshots[0].evidence['1:2'])
+  const ballots = calls.filter(x => x.input.取材任务 === '提名整段').map(x => JSON.stringify(x.input))
+  assert.equal(new Set(ballots).size, ballots.length)
+  const count = calls.length
+  assert.equal(await generateLetter(ctx, input), '写完了。')
+  assert.deepEqual(calls.slice(count).map(c => c.label), ['写信'])
+  assert.equal(snapshots.length, 2)
+  assert.deepEqual(snapshots[1].notes, snapshots[0].notes)
+  assert.notEqual(snapshots[1].id, snapshots[0].id)
+  assert.ok(calls.every(c => c.size <= 2457))
+})
+
+test('a nearby reply or an embedded quote cannot verify an attribution to the focal message', async t => {
+  const { directory } = await makeExport(t, '--- 2026-01-01 ---\n本人 01:02:03:\n我想把旧书修好。')
+  const evidence = { '1:2': [
+    '读书群.txt · 线索〔1:2〕', '〔1:2〕2026-01-01 01:02:03 本人（本人）', '我想把旧书修好。',
+    '> 引用（不属发言正文）小林：带把剪刀。', '〔1:5〕2026-01-01 01:03:33 小林', '那我去拿浆糊。',
+  ].join('\n') }
+  const savedMaterials = { id: 'sample', notes: ['修旧书'], evidence }
+  for (const phrase of ['带把剪刀。', '那我去拿浆糊。']) {
+    const { ctx, calls } = scripted(8192, () => ({
+      text: '你说“' + phrase + '”〔1:2〕。小林说“那我去拿浆糊。”〔1:5〕'
+    }))
+    const text = await generateLetter(ctx, { directory, savedMaterials })
+    assert.equal(text, '小林说“那我去拿浆糊。”')
+    assert.equal(calls.length, 1)
+  }
+})
+
+test('resuming from saved materials can finish with several bad quotations and records only counts', async t => {
+  const { directory } = await makeExport(t, '春天见。')
+  const notesDirectory = join(directory, '快速版', '阅读笔记')
+  const savedMaterials = { id: 'example', notes: ['约好春天再见。'], evidence: { '1:1': '春天见。' } }
+  const draft = ['朋友：', '那天你说“春天见。”〔1:1〕', '那天你还说“私密样本”。还记得那棵树吗？',
+    '有人说“没出现过”〔1:1〕。', '你曾说“完全不对”〔1:9〕。', '还有“最后一句”。愿你安好。'].join('\n\n')
+  const { ctx, calls } = scripted(256000, () => ({ text: draft }))
+  const text = await generateLetter(ctx, { directory, notesDirectory, savedMaterials })
+  assert.equal(calls.length, 1)
+  assert.equal(text, '朋友：\n\n那天你说“春天见。”\n\n还记得那棵树吗？\n\n愿你安好。')
+  const log = (await readdir(notesDirectory)).find(file => file.startsWith('写信-'))
+  const contents = await readFile(join(notesDirectory, log), 'utf8')
+  assert.doesNotMatch(contents, /私密样本|春天见|没出现过|那棵树/u)
+  const last = JSON.parse(contents.trim().split('\n').at(-1))
+  assert.equal(last.action, 'verify_quotes')
+  assert.equal(last.checked, 5)
+  assert.equal(last.missingSource, 1)
+  assert.equal(last.unmatched, 3)
+  assert.equal(last.removedSentences, 4)
+  assert.equal(last.outcome, 'ready')
+})
+
+test('an entirely unverifiable rewrite stops once instead of publishing an empty letter', async t => {
+  const { directory } = await makeExport(t, '春天见。')
+  const savedMaterials = { id: 'example', notes: ['小树'], evidence: {} }
+  const { ctx, calls } = scripted(256000, () => ({ text: '小树：\n\n你说“一个编造的引文”。' }))
+  await assert.rejects(generateLetter(ctx, { directory, savedMaterials }), /未得到可用的来信正文/u)
+  assert.equal(calls.length, 2)
+  assert.match(calls[1].opts.system, /全篇用自己的话转述/u)
+  assert.doesNotMatch(JSON.stringify(calls[1].input), /编造的引文/u)
 })

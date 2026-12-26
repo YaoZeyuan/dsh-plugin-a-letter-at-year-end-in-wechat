@@ -52,22 +52,32 @@ export interface ExportProgress {
 export interface ReadingGaps {
   batches: number[]
   fragments: number
+  timeoutFragments?: number
   characters: number
   total: number
 }
 
 export interface LetterProgress {
   gaps?: ReadingGaps
-  stage: 'reading' | 'merging' | 'writing' | 'rendering'
+  stage: 'reading' | 'researching' | 'merging' | 'writing' | 'rendering'
   checked: number
   total: number
   active?: number
   round?: number
 }
 
+/** Local checkpoint of the selected notes and their source passages. */
+export interface MaterialReview {
+  id: string
+  notes: string[]
+  evidence: Record<string, string>
+}
+
 export interface LetterInput {
   directory: string
   notesDirectory?: string
+  savedMaterials?: MaterialReview
+  onMaterials?: (materials: MaterialReview) => Promise<void>
   recipient?: string
   dateRange?: string
   signal?: AbortSignal
@@ -93,6 +103,7 @@ export interface RankJob {
 export interface QuickLetterSummary {
   gaps?: ReadingGaps
   status: 'writing' | 'completed' | 'failed' | 'cancelled'
+  reviewId?: string
   stage?: LetterProgress['stage']
   progress?: { checked: number; total?: number; active?: number; round?: number }
   error?: string
@@ -118,6 +129,10 @@ export interface TaskSummary {
 
 export interface Task extends TaskSummary {
   sourceId: string
+  /** Binds the reviewed file to this task, including across restarts. */
+  reviewDigest?: string
+  /** Snapshot for local downloads, including when no account is logged in. */
+  recipient?: string
   handoff?: { sessionId: string; requestId: string; accepted: boolean }
 }
 

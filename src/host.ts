@@ -58,6 +58,17 @@ export function quickLetterWriter(ctx: Context) {
     result: ReturnType<typeof quickCapability>
   } | undefined
   const unavailable = { available: false, reason: '暂时无法确认当前模型的输出上限，请使用 DSH 对话。' }
+  async function run<T>(input: LetterInput, operation: (model: DshModelContext, input: LetterInput) => Promise<T>) {
+    try {
+      const model = modelContext()
+      if (!model) throw new QuickUnavailableError(unavailable.reason)
+      return await operation(model, input)
+    } catch (error) {
+      // A submit-time check can go stale while materials are collected.
+      if (error instanceof QuickUnavailableError) cached = undefined
+      throw error
+    }
+  }
   return {
     async capability(force = false) {
       const model = modelContext()
@@ -78,18 +89,7 @@ export function quickLetterWriter(ctx: Context) {
       cached = { llm: model.llm, route, until: Date.now() + 15_000, result }
       return result
     },
-    async write(input: LetterInput) {
-      try {
-        const model = modelContext()
-        if (!model) throw new QuickUnavailableError(unavailable.reason)
-        return await generateLetter(model, input)
-      } catch (error) {
-        // A submit-time check can go stale while materials are collected.
-        // The next panel refresh must probe the route again after fallback.
-        if (error instanceof QuickUnavailableError) cached = undefined
-        throw error
-      }
-    },
+    write: (input: LetterInput) => run(input, generateLetter),
   }
 }
 

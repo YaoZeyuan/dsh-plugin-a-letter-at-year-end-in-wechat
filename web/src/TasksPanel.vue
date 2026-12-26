@@ -46,10 +46,14 @@ function gapSummary(gaps: ReadingGaps) {
 }
 
 function gapDetail(gaps: ReadingGaps) {
-  return `共 ${count.format(gaps.total)} 批材料，第 ${gaps.batches.join('、')} 批有遗漏。原文仍保留在本机存档里。`
+  const timeout = gaps.timeoutFragments
+    ? `其中 ${count.format(gaps.timeoutFragments)} 个片段连续 3 次请求超时。`
+    : ''
+  return `共 ${count.format(gaps.total)} 批材料，第 ${gaps.batches.join('、')} 批有遗漏。${timeout}原文仍保留在本机存档里。`
 }
 
-const labels: Record<TaskSummary['status'], string> = {
+type DisplayStatus = TaskSummary['status']
+const labels: Record<DisplayStatus, string> = {
   exporting: '正在收集材料', ready: '材料已就绪', writing: '正在写信',
   submitted: '已交给 DSH', completed: '信已写好', failed: '这次没能完成', cancelled: '已取消',
 }
@@ -84,7 +88,7 @@ function mode(task: TaskSummary): WritingMode {
   return quickEnabled(task) && (task.quick || task.mode === 'quick') ? 'quick' : 'free'
 }
 
-function displayStatus(task: TaskSummary): TaskSummary['status'] {
+function displayStatus(task: TaskSummary): DisplayStatus {
   if (taskActive(task)) return task.status === 'exporting' ? 'exporting' : 'writing'
   if (!detail.value) {
     if (task.hasLetter || task.quick?.hasLetter) return 'completed'
@@ -116,6 +120,7 @@ function quickProgress(task: TaskSummary) {
     if (incomplete) return `已完整读完 ${progress.checked} 批，另有 ${incomplete} 批有遗漏。`
     return `已读完 ${progress.checked} / ${progress.total} 批材料。`
   }
+  if (task.quick?.stage === 'researching') return `已回查 ${progress.checked} / ${progress.total} 项。`
   if (task.quick?.stage === 'merging') return `已整理 ${progress.checked} / ${progress.total} 组笔记。`
   return ''
 }
@@ -162,6 +167,9 @@ function year(task: TaskSummary) {
 function title(task: TaskSummary) {
   if (delivered.value) return props.recipient ? props.recipient + '，你的信到了。' : '你的信到了。'
   if (task.archiveId && task.status === 'exporting') return '正在打开存档'
+  if (task.quick?.status === 'writing' && task.quick.stage !== 'writing' && task.quick.stage !== 'rendering') {
+    return '正在整理这一年的片段'
+  }
   if (detail.value && mode(task) === 'quick' && quickInterrupted(task)) return '等你回来，接着写。'
   return labels[displayStatus(task)]
 }
@@ -266,9 +274,11 @@ onMounted(() => {
             </template>
             <template v-else>
               <p v-if="quickInterrupted(task)" class="intro">{{ quickProgress(task) }}材料已留在这台电脑上。</p>
-              <p v-else class="intro">{{ mode(task) === 'quick' ? '从收好的材料里，写一封给自己的信。'
+              <p v-else class="intro">{{ mode(task) === 'quick' ? '翻开那些对话，找找值得重提的时刻。'
                 : '另开一段 DSH 对话，一起慢慢改。' }}</p>
-              <p v-if="mode(task) === 'quick'">如果写信时读不到模型的输出上限，会改用 DSH 对话。</p>
+              <p v-if="mode(task) === 'quick' && !task.quick?.reviewId">
+                快速模式会整理片段、回查原话，然后自动写信。若开始取材时读不到模型的输出上限，会改用 DSH 对话直接写信。
+              </p>
               <p v-if="!retryInDsh(task) && !task.sessionId && (mode(task) === 'free' || quickInterrupted(task))">
                 DSH 对话会{{ task.quick ? '重新' : '' }}读取材料，可能产生额外用量或请求工具授权。
               </p>
@@ -276,7 +286,7 @@ onMounted(() => {
               <div v-if="mode(task) === 'quick'" class="task-actions">
                 <button class="button" data-task-write type="button"
                   :disabled="busy || quickAvailable !== true" @click="emit('action', task.id, 'quick')">
-                  {{ task.quick ? '继续写信' : '生成来信' }}
+                  {{ task.quick ? '继续写信' : '开始写信' }}
                 </button>
                 <button v-if="task.quick?.status === 'cancelled' && !task.sessionId && !task.hasLetter && handoffAvailable"
                   class="text-link" type="button" :disabled="busy" @click="handoff(task)">交给 DSH 对话</button>
@@ -310,7 +320,7 @@ onMounted(() => {
               </button>
               <a class="text-link" :hidden="compact" :data-task-download="version === 'free' ? '' : undefined"
                 :data-task-download-quick="version === 'quick' ? '' : undefined"
-                :href="letterUrl({ id: task.id, mode: version }, true)" download="来信.html">
+                :href="letterUrl({ id: task.id, mode: version }, true)" download>
                 下载{{ detail ? '' : versionName(task, version) }} HTML
               </a>
             </div>
@@ -348,7 +358,7 @@ onMounted(() => {
           <button class="text-link" aria-label="关闭预览" type="button" autofocus @click="previewDialog?.close()">
             <span aria-hidden="true">←</span> {{ detail ? '返回信封' : history ? '返回信笺列表' : '返回写信记录' }}
           </button>
-          <a class="text-link" :href="letterUrl(preview, true)" download="来信.html">
+          <a class="text-link" :href="letterUrl(preview, true)" download>
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"
               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
             保存这封信

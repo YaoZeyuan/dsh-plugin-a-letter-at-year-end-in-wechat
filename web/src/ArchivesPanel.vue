@@ -11,7 +11,11 @@ const props = defineProps<{
   quickUnavailableReason?: string
   handoffAvailable: boolean
 }>()
-const emit = defineEmits<{ resume: [id: string, mode: 'quick' | 'free']; folder: [id: string]; remove: [id: string] }>()
+const emit = defineEmits<{
+  resume: [id: string, mode: 'quick' | 'free']
+  folder: [id: string]
+  remove: [id: string]
+}>()
 const removal = ref<HTMLDialogElement>()
 const removing = ref<TaskSummary>()
 async function askToRemove(task: TaskSummary) {
@@ -97,7 +101,7 @@ function yearTitle(task: TaskSummary) {
       <WritingModes v-model="mode" name="resumeMode" :quick-available="quickAvailable"
         :quick-unavailable-reason="quickUnavailableReason" :handoff-available="handoffAvailable" />
       <p>将复制这份材料，原来的信和对话都会保留。使用远程模型时，相关聊天内容可能会发送给模型提供方。</p>
-      <p v-if="mode === 'quick'">如果写信时读不到模型的输出上限，会改用 DSH 对话。</p>
+      <p v-if="mode === 'quick'">快速模式会整理片段、回查原话，然后自动写信。若开始取材时读不到模型的输出上限，会改用 DSH 对话直接写信。</p>
       <p v-if="!available" role="status">当前 DSH 无法使用这种写法，请检查配置或试试另一种。</p>
       <button type="button" id="resume" class="button" :disabled="busy || !available" @click="emit('resume', archive.id, mode)">从这份存档开始</button>
     </template>

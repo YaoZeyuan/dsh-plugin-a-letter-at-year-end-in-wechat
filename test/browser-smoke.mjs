@@ -344,8 +344,21 @@ try {
   })
   await detail.getByRole('button', { name: '交给 DSH 写信', exact: true }).waitFor()
   await detail.getByRole('radio', { name: '快速模式', exact: true }).check()
+  const taskApiPath = pageUrl.pathname + 'api/tasks/' + id
+  const workflowRequests = []
+  page.on('request', request => {
+    const pathname = new URL(request.url()).pathname
+    if (request.method() !== 'POST' || !pathname.startsWith(taskApiPath + '/')) return
+    const action = pathname.slice(taskApiPath.length + 1)
+    if (['quick', 'review', 'approve'].includes(action)) workflowRequests.push(action)
+  })
   await detail.locator('[data-task-write]').click()
-  await detail.locator('[data-task-status][data-status="failed"]').waitFor({ timeout: 120_000 })
+  const outcome = detail.locator('[data-task-status]:is([data-status="review"], [data-status="failed"])')
+  await outcome.waitFor({ timeout: 120_000 })
+  assert.equal(await outcome.getAttribute('data-status'), 'failed', '应直接进入模型写信并触发脚本模型的模拟写信失败')
+  assert.deepEqual(workflowRequests, ['quick'], '只提交一次写信请求，无须读取或确认材料')
+  assert.equal(await detail.locator('[data-task-approve]').count(), 0)
+  assert.equal(await framePath(), taskPath)
   assert.match(await detail.locator('[data-task-quick-error]').innerText(), /没有返回完整来信/u)
   const retry = detail.locator('[data-task-handoff-retry]')
   assert.equal((await retry.innerText()).trim(), '用 DSH 对话重新写信')
@@ -380,6 +393,7 @@ try {
   await letterConversation.waitFor()
   assert.equal(handoffRequests, 1, '再次打开对话不应重复提交提示词')
   await detail.getByRole('button', { name: '更多选项' }).click()
+  assert.equal(await detail.locator('[data-task-download]').getAttribute('download'), '', '任务详情应沿用服务端文件名')
   const download = await detail.locator('[data-task-download]').getAttribute('href')
   const letter = new URL(download, url)
   letter.search = ''
@@ -401,7 +415,7 @@ try {
     const prompt = await readFile(join(directory, '写信提示词.md'), 'utf8')
     assert.match(prompt, /摘记索引\.txt/u)
     const noteIndex = await readFile(join(directory, '摘记索引.txt'), 'utf8')
-    assert.match(noteIndex, /快速版\/阅读笔记\/[a-f0-9]{64}\.md · 文件 1 第/u)
+    assert.match(noteIndex, /快速版\/阅读笔记\/02-细读-摘记-r1-[a-f0-9]{64}\.md · 文件 1 第/u)
     const index = await readFile(join(inputs, '导出索引.txt'), 'utf8')
     assert.match(index, /岁末来信/)
     const file = await readFile(join(directory, '来信.html'), 'utf8')
@@ -430,10 +444,24 @@ try {
   await heading.click()
   await page.keyboard.press('PageDown')
   assert.ok(await waitForScroll(el => el.scrollTop > 0), '隐藏滚动条后仍应支持键盘翻页')
-  await scrollPage.evaluate(el => el.scrollTo(0, el.scrollHeight))
+  // Finish the keyboard animation before testing an independent wheel gesture.
+  await scrollPage.evaluate(el => el.scrollTo({ top: el.scrollHeight, behavior: 'instant' }))
+  assert.ok(await waitForScroll(el => el.scrollTop + el.clientHeight >= el.scrollHeight - 1), '测试前应滚到页尾')
   await previewFrame.hover()
-  await page.mouse.wheel(0, -400)
-  assert.ok(await waitForScroll(el => el.scrollTop + el.clientHeight < el.scrollHeight - 1), '仍可用滚轮向上读信')
+  const scrolledUp = el => el.scrollTop + el.clientHeight < el.scrollHeight - 1
+  for (let i = 0; i < 4 && !await scrollPage.evaluate(scrolledUp); i++) {
+    await sleep(120)
+    await page.mouse.wheel(0, -400)
+  }
+  assert.ok(await waitForScroll(scrolledUp), '仍可用滚轮向上读信')
+  const saveLetter = letterPreview.getByRole('link', { name: '保存这封信', exact: true })
+  assert.equal(await saveLetter.getAttribute('download'), '', '预览保存应沿用服务端文件名')
+  const [saved] = await Promise.all([page.waitForEvent('download'), saveLetter.click()])
+  try {
+    assert.equal(saved.suggestedFilename(), format.format(fixture.bounds.end - 1).slice(0, 4) + '岁末来信-合成账号亲启.html')
+  } finally {
+    await saved.cancel()
+  }
   await letterPreview.getByRole('button', { name: '关闭预览' }).click()
   await letterPreview.waitFor({ state: 'hidden' })
   await closeShelf()
@@ -454,6 +482,7 @@ try {
   await openHistory()
   const historyDownload = shelf.getByRole('link', { name: '下载 HTML', exact: true })
   await historyDownload.waitFor()
+  assert.equal(await historyDownload.getAttribute('download'), '', '停服后保存仍应沿用服务端文件名')
   const stoppedLetter = new URL(await historyDownload.getAttribute('href'), url)
   stoppedLetter.search = ''
   assert.equal(stoppedLetter.href, letter.href, '停服后历史来信指向同一静态文件')
@@ -495,7 +524,7 @@ try {
     consentBeforePrepare: true, profileAfterPrepare: true, profileAfterRestart: true, avatar: 'intercepted-fixture',
     historyAfterStop: true, fileFallback: manual, reauthorizationAfterRestart: true,
     sidebar: true, panelReopen: true, draftPreserved: hasDraft, previewPreserved: true, taskRoute: taskPath,
-    opened: process.argv.includes('--open'), openedInPlugin: true, handoffSessionId: task.sessionId }))
+    opened: process.argv.includes('--open'), openedInPlugin: true, automaticQuickWorkflow: true, handoffSessionId: task.sessionId }))
 } finally {
   await browser.close()
 }

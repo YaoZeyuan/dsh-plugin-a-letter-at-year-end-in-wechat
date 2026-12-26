@@ -66,7 +66,10 @@ class LetterFixture extends LlmAdapter {
         result = this.failNextDraft ? '# 合成材料来信' : '## 合成材料来信\n\n这是 **快速模式** 的 Markdown 验收成品。'
         this.failNextDraft = false
       } else {
-        result = '- 合成群聊中有可核对的本人发言。'
+        // Carry forward a source supplied by the transcript or research task.
+        // A plain reading batch may not include message-level markers yet.
+        const source = /〔\d+:\d+〕/u.exec(text)?.[0] ?? ''
+        result = '- 合成群聊中有可核对的本人发言。' + source
       }
     } else if (text.includes('收信人："合成账号"') && text.includes('聊天记录/导出索引.txt')) {
       if (options.purpose === undefined) await this.writeLetter(options.sessionId, text)

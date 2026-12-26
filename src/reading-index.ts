@@ -1,5 +1,6 @@
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
+import { noteFiles } from './workflow-notes.js'
 import { readNote } from './workflow-materials.js'
 
 // Only reconstruct source coordinates. Never copy arbitrary text from the
@@ -25,7 +26,9 @@ export async function readingIndex(quick: string, signal = new AbortController()
     if (!(await lstat(path)).isDirectory() || await realpath(path) !== path) return
   }
   let latest = '', changed = -Infinity
-  for (const name of await readdir(notes)) {
+  const names = await readdir(notes)
+  const files = noteFiles(names)
+  for (const name of names) {
     if (!/^运行-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.jsonl$/u.test(name)) continue
     const path = join(notes, name)
     const stat = await lstat(path)
@@ -49,8 +52,13 @@ export async function readingIndex(quick: string, signal = new AbortController()
       entries.set(row.batch, '略过，不补读' + locations(row.ranges))
       continue
     }
+    if (row.action === 'skip' && row.cause === 'timeout') {
+      entries.set(row.batch, '请求超时，可按需补读' + locations(row.ranges))
+      continue
+    }
     if (!['saved', 'cached'].includes(row.outcome) || typeof row.key !== 'string' || !/^[a-f0-9]{64}$/u.test(row.key)) continue
-    const file = row.key + '.md'
+    const file = files.get(row.key + '.md')
+    if (!file) continue
     const info = await lstat(join(notes, file)).catch(() => undefined)
     if (info?.isFile() && info.nlink === 1 && info.size > 0) {
       entries.set(row.batch, '快速版/阅读笔记/' + file + locations(row.ranges))

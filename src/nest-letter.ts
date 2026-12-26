@@ -9,7 +9,9 @@ import type { ArgumentsHost, DynamicModule, ExceptionFilter, ExecutionContext } 
 import { NestFactory } from '@nestjs/core'
 import { ExpressAdapter } from '@nestjs/platform-express'
 import type { LetterState } from './contracts.js'
+import { attachmentHeader } from './letter-file.js'
 import { maxLetterFontImportBytes } from './letter-font.js'
+import { withQuickSignature } from './letter-html.js'
 import { fail, isId, isRecord, LetterService } from './service.js'
 
 export const PREFIX = '/dsh/wechat-year-end-letter'
@@ -23,9 +25,9 @@ const readingStyle = `<style media="screen">
   :root::-webkit-scrollbar, body::-webkit-scrollbar { display: none !important; }
 </style>`
 
-function previewLetter(bytes: Buffer): string {
+function previewLetter(contents: Buffer | string): string {
   // Free-mode letters can omit the head and body tags.
-  return bytes.toString('utf8').replace(/<\/(?:head|body|html)\s*>|$/iu, tag => readingStyle + tag)
+  return contents.toString().replace(/<\/(?:head|body|html)\s*>|$/iu, tag => readingStyle + tag)
 }
 
 const missing = '找不到这个岁末来信页面'
@@ -182,10 +184,14 @@ class LetterPageController {
     if (pathname(request) !== PREFIX + '/letters/' + pathId(id)) fail(404, missing)
     if (mode !== undefined && mode !== 'free' && mode !== 'quick') fail(404, missing)
     const file = await this.service.artifact(id, 'letter', mode)
-    const bytes = await readFile(file)
-    if (download === '1') response.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent('来信.html'))
+    // Upgrade unsigned quick letters for the response only. Preserve the
+    // stored artifact and the exact bytes of any hand-written DSH letter.
+    const contents = mode === 'quick'
+      ? withQuickSignature(await readFile(file, 'utf8'), (await lstat(file)).mtime)
+      : await readFile(file)
+    if (download === '1') response.setHeader('Content-Disposition', attachmentHeader(this.service.downloadFilename(id)))
     response.writeHead(200, { 'Content-Type': html, 'Content-Security-Policy': letterPolicy })
-    response.end(preview === '1' && download !== '1' ? previewLetter(bytes) : bytes)
+    response.end(preview === '1' && download !== '1' ? previewLetter(contents) : contents)
   }
 }
 

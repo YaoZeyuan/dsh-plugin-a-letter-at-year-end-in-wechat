@@ -69,23 +69,30 @@ async function metadata(ctx: DshModelContext, route: Route, signal: AbortSignal)
     efforts: info.reasoning?.efforts?.map(item => item.id) ?? [] }
 }
 
-// A metadata provider may never resolve, even after cancellation. This timeout
-// applies to discovery only, never to generation or a running task.
-async function lookup<T>(signal: AbortSignal, work: (lookupSignal: AbortSignal) => Promise<T>): Promise<T> {
+// An adapter may keep its promise pending after cancellation.
+async function withinDeadline<T>(signal: AbortSignal, ms: number, message: string,
+  work: (scoped: AbortSignal) => Promise<T>): Promise<T> {
   signal.throwIfAborted()
   const timer = new AbortController()
   const scoped = AbortSignal.any([signal, timer.signal])
-  const timeout = setTimeout(() => timer.abort(Object.assign(new Error('模型准备超时'), { code: 'TIMEOUT' })), 5000)
+  const timeout = setTimeout(() => timer.abort(Object.assign(new Error(message), { code: 'TIMEOUT' })), ms)
   let rejectLookup: (reason: unknown) => void
   const stopped = new Promise<never>((_, reject) => { rejectLookup = reject })
   const stop = () => rejectLookup(scoped.reason)
   scoped.addEventListener('abort', stop, { once: true })
   try {
-    return await Promise.race([stopped, work(scoped)])
+    return await Promise.race([stopped, Promise.resolve().then(() => {
+      scoped.throwIfAborted()
+      return work(scoped)
+    })])
   } finally {
     clearTimeout(timeout)
     scoped.removeEventListener('abort', stop)
   }
+}
+
+function lookup<T>(signal: AbortSignal, work: (lookupSignal: AbortSignal) => Promise<T>): Promise<T> {
+  return withinDeadline(signal, 5000, '模型准备超时', work)
 }
 
 export async function resolveRoute(ctx: DshModelContext, signal: AbortSignal) {
@@ -114,7 +121,7 @@ export async function quickCapability(ctx: DshModelContext, signal = new AbortCo
 }
 
 type BoundRoute = Awaited<ReturnType<typeof resolveRoute>>
-type Cause = 'context' | 'limit' | 'temporary' | 'throttle' | 'blocked' | 'refused'
+type Cause = 'context' | 'limit' | 'temporary' | 'timeout' | 'throttle' | 'blocked' | 'refused'
 export class RequestProblem extends Error {
   constructor(readonly kind: Cause, message: string, readonly retryMs?: number) { super(message) }
 }
@@ -163,7 +170,9 @@ function providerProblem(failure: Failure, phase: 'prepare' | 'stream') {
     case 'EMPTY_RESPONSE': case 'STREAM_CLOSED': case 'MALFORMED_RESPONSE': case 'INVALID_RESPONSE':
       return new RequestProblem('temporary', '模型没有返回完整正文，请稍后继续。')
     case 'TIMEOUT':
-      return new RequestProblem('temporary', phase === 'prepare' ? '准备模型超时，请稍后继续。' : '模型响应超时，请稍后继续。')
+      return phase === 'prepare'
+        ? new RequestProblem('temporary', '准备模型超时，请稍后继续。')
+        : new RequestProblem('timeout', '模型响应超时，请稍后继续。')
     case 'ABORTED': return new RequestProblem('blocked', 'DSH 中止了模型请求，已保留笔记。')
   }
   if (code === 'RATE_LIMIT' || status === 429) {
@@ -184,6 +193,7 @@ function providerProblem(failure: Failure, phase: 'prepare' | 'stream') {
 
 // One pool per plugin process, shared by initial attempts, retries and all stages.
 export const concurrency = 32
+const streamDeadlineMs = 5 * 60 * 1000
 class Pool {
   private busy = 0
   private waiters: (() => void)[] = []
@@ -220,9 +230,8 @@ export class WorkflowClient {
   constructor(private ctx: DshModelContext, readonly model: BoundRoute,
     private signal: AbortSignal, private log: (entry: object) => Promise<void>) {}
 
-  effort(stage: Stage) {
+  effort(_stage: Stage) {
     const { efforts, effort } = this.model
-    if (stage !== '写信' && efforts.includes('off')) return 'off'
     return effort && efforts.includes(effort) ? effort : undefined
   }
 
@@ -283,6 +292,7 @@ export class WorkflowClient {
     let budget = model.budget
     let outcome = 'error'
     const active = this.active
+    let iterator: AsyncIterator<Chunk> | undefined
     try {
       signal.throwIfAborted()
       const prepared = ctx.llm.prepareCall ? await lookup(signal, scope => ctx.llm.prepareCall!(route, scope)) : undefined
@@ -295,29 +305,39 @@ export class WorkflowClient {
       if (size > budget) throw new RequestProblem('context', '模型可用额度减少，请用更小的批次继续。')
       signal.throwIfAborted()
       phase = 'stream'
-      const stream = (prepared ?? ctx.llm).stream({ ...(prepared?.config ?? route), ...prompt, signal })
+      await this.log({ stage, batch, attempt, phase, action: 'start', active, limit: this.ceiling, timeoutMs: streamDeadlineMs })
       const blocks = new Map<number, string>()
-      for await (const chunk of stream) {
-        signal.throwIfAborted()
-        if (chunk.type === 'text-delta') blocks.set(chunk.index, (blocks.get(chunk.index) ?? '') + chunk.text)
-        if (chunk.type === 'block-end' && chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
-          blocks.set(chunk.index, chunk.block.text)
-        }
-        if (chunk.type === 'usage') usage = chunk.usage
-        if (chunk.type === 'finish') {
-          reason = ['stop', 'max-tokens', 'error', 'aborted', 'tool-calls'].includes(chunk.reason.kind)
-            ? chunk.reason.kind : 'unknown'
-          if (reason === 'error' || reason === 'aborted') {
-            failure = diagnostic(chunk.reason.failure ?? { code: reason === 'aborted' ? 'ABORTED' : 'UNKNOWN' })
-            throw providerProblem(failure, phase)
+      await withinDeadline(signal, streamDeadlineMs, '模型响应超时', async scope => {
+        const stream = (prepared ?? ctx.llm).stream({ ...(prepared?.config ?? route), ...prompt, signal: scope })
+        const reader = stream[Symbol.asyncIterator]()
+        iterator = reader
+        for (;;) {
+          const { value: chunk, done } = await reader.next()
+          scope.throwIfAborted()
+          if (done) {
+            iterator = undefined
+            break
           }
-          if (reason === 'max-tokens') {
-            lowered = count(chunk.reason.maxTokens)
-            throw new RequestProblem(valid(lowered) ? 'context' : 'limit',
-              'DSH 模型输出达到上限，未完成' + stage + '。已保存完整笔记，可以继续或交给 DSH 对话。')
+          if (chunk.type === 'text-delta') blocks.set(chunk.index, (blocks.get(chunk.index) ?? '') + chunk.text)
+          if (chunk.type === 'block-end' && chunk.block.type === 'text' && typeof chunk.block.text === 'string') {
+            blocks.set(chunk.index, chunk.block.text)
+          }
+          if (chunk.type === 'usage') usage = chunk.usage
+          if (chunk.type === 'finish') {
+            reason = ['stop', 'max-tokens', 'error', 'aborted', 'tool-calls'].includes(chunk.reason.kind)
+              ? chunk.reason.kind : 'unknown'
+            if (reason === 'error' || reason === 'aborted') {
+              failure = diagnostic(chunk.reason.failure ?? { code: reason === 'aborted' ? 'ABORTED' : 'UNKNOWN' })
+              throw providerProblem(failure, phase)
+            }
+            if (reason === 'max-tokens') {
+              lowered = count(chunk.reason.maxTokens)
+              throw new RequestProblem(valid(lowered) ? 'context' : 'limit',
+                'DSH 模型输出达到上限，未完成' + stage + '。已保存完整笔记，可以继续或交给 DSH 对话。')
+            }
           }
         }
-      }
+      })
       signal.throwIfAborted()
       const text = [...blocks].sort(([left], [right]) => left - right).map(([, value]) => value).join('\n').trim()
       if (reason !== 'stop' || !text) {
@@ -344,11 +364,13 @@ export class WorkflowClient {
       this.restrict(problem, attempt)
       throw problem
     } finally {
+      // Some iterators block return() until a pending next() resolves.
+      if (iterator) void Promise.resolve().then(() => iterator?.return?.()).catch(() => {})
       this.active--
       pool.leave()
       for (const wake of this.ready.splice(0)) wake()
       await this.log({ stage, batch, attempt, phase, ...failure, active, limit: this.ceiling, inputEstimate: size, budget,
-        maxTokens, lowered, reason, outcome: signal.aborted ? 'cancelled' : outcome,
+        maxTokens, lowered, effort, reason, outcome: signal.aborted ? 'cancelled' : outcome,
         queuedMs: dispatch - started, elapsedMs: Date.now() - dispatch,
         inputTokens: count(usage?.inputTokens), outputTokens: count(usage?.outputTokens), cacheReadTokens: count(usage?.cacheReadTokens) })
     }

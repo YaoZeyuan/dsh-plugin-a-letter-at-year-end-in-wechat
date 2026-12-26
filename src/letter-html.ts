@@ -153,7 +153,66 @@ code { font-size: .88em; }
 }
 `
 
-export function renderLetter(markdown: string, options: { fontCss?: string; dateRange?: string } = {}): string {
+const signatureStyle = `
+.letter-signature {
+  display: flex; justify-content: flex-end; align-items: center; gap: .85rem;
+  text-align: right; margin-top: 2rem; line-height: 1.55; break-inside: avoid;
+}
+.letter-signature .seal { margin: 0; flex: none; print-color-adjust: exact; }
+.letter-signature .author { font-size: 1.18rem; }
+.letter-signature time { display: block; margin-top: .28rem; font-size: .84rem; letter-spacing: .08em; color: #80583a; }
+@media print { .letter-body > :last-child { break-after: avoid; } }
+`
+const beijingDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' })
+const digits = '〇一二三四五六七八九'
+
+function signatureDate(date: Date) {
+  const [year, month, day] = beijingDay.format(date).split('-')
+  function number(n: number): string {
+    if (n < 10) return digits[n]
+    return (n < 20 ? '' : digits[Math.floor(n / 10)]) + '十' + (n % 10 ? digits[n % 10] : '')
+  }
+  return year.replace(/\d/gu, n => digits[Number(n)]) + '年' + number(Number(month)) + '月' + number(Number(day)) + '日'
+}
+
+// Only recognize standalone lines at the end of a rendered paragraph. Never
+// transplant arbitrary HTML from an old letter into the signature.
+function signedBody(body: string, writtenAt: Date, preserveComplete = false) {
+  let author = '', date = ''
+  for (let i = 0; i < 2; i++) {
+    const line = /(<p>|<br>\r?\n)((?:<(?:strong|em)>)?[^<\r\n]{1,60}(?:<\/(?:strong|em)>)?)<\/p>$/u.exec(body)
+    if (!line) break
+    const text = line[2].replace(/<\/?(?:strong|em)>/gu, '').trim()
+    if (!date && /^(?:[\d〇零一二三四五六七八九]{4}年[\d一二三四五六七八九十]{1,3}月[\d一二三四五六七八九十]{1,3}日|\d{4}[-./]\d{1,2}[-./]\d{1,2})$/u.test(text)) date = text
+    else if (!author && /^(?:[—-]{1,2}\s*)?(?:我|另一个你|未来的你|[\p{Script=Han}]{1,12}的我|你的(?:老)?朋友|岁末来信|ChatGPT|DeepSeek|DSH)$/iu.test(text)) author = text
+    else break
+    body = body.slice(0, line.index).trimEnd() + (line[1] === '<p>' ? '' : '</p>')
+  }
+  if (preserveComplete && author && date) return
+  return `<div class="letter-body">
+${body}
+</div>
+<footer class="letter-signature">
+<div><div class="author">${escapeHtml(author || '我')}</div><time>${escapeHtml(date || signatureDate(writtenAt))}</time></div>
+<div class="seal" aria-hidden="true"><span>冬安</span></div>
+</footer>`
+}
+
+export function withQuickSignature(html: string, writtenAt: Date): string {
+  const marker = '<div class="letter-body">'
+  const start = html.lastIndexOf(marker)
+  const cssEnd = html.lastIndexOf('</style>', start)
+  if (start < 0 || cssEnd < 0 || !html.slice(cssEnd, start).includes('<svg class="postmark"')) return html
+  const end = html.indexOf('</div>', start)
+  if (end < 0 || !/^<\/div>\s*<footer class="seal" aria-hidden="true"><span>冬安<\/span><\/footer>\s*<\/main>\s*<\/body>\s*<\/html>\s*$/u.test(html.slice(end))) return html
+  const body = html.slice(start + marker.length, end).trim()
+  const signed = signedBody(body, writtenAt, true)
+  if (!signed) return html
+  return html.slice(0, cssEnd) + signatureStyle + html.slice(cssEnd, start) +
+    signed + html.slice(html.indexOf('</footer>', end) + '</footer>'.length)
+}
+
+export function renderLetter(markdown: string, options: { fontCss?: string; dateRange?: string; writtenAt?: Date } = {}): string {
   if (typeof markdown !== 'string') throw new Error('DSH 没有生成来信正文')
   const source = markdown.trim()
   const fenced = /^```(?:markdown|md)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/iu.exec(source)
@@ -173,7 +232,7 @@ export function renderLetter(markdown: string, options: { fontCss?: string; date
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'">
 <title>${escapeHtml(title)}</title>
 <style>
-${embeddedFont(options.fontCss)}${style}
+${embeddedFont(options.fontCss)}${style}${signatureStyle}
 </style>
 </head>
 <body>
@@ -187,10 +246,7 @@ ${embeddedFont(options.fontCss)}${style}
 </svg>
 ${heading ? `<p class="label">${letterName}</p>\n` : ''}<h1>${inline(title)}</h1>
 ${options.dateRange ? `<p class="date-range">${escapeHtml(options.dateRange)}</p>\n` : ''}</header>
-<div class="letter-body">
-${body}
-</div>
-<footer class="seal" aria-hidden="true"><span>冬安</span></footer>
+${signedBody(body, options.writtenAt ?? new Date())}
 </main>
 </body>
 </html>

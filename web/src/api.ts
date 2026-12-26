@@ -34,7 +34,7 @@ function isState(body: unknown): body is LetterState {
   return hasStateFields(body) && Array.isArray(body.savedLetters) && typeof body.startSupported === 'boolean'
 }
 
-async function request(path: string, options: RequestInit): Promise<LetterState> {
+async function request(path: string, options: RequestInit) {
   const response = await fetch(ROOT + '/api' + path, {
     cache: 'no-store',
     credentials: 'same-origin',
@@ -47,6 +47,11 @@ async function request(path: string, options: RequestInit): Promise<LetterState>
       : '请求失败（HTTP ' + response.status + '）'
     throw new Error(error)
   }
+  return { body, response }
+}
+
+async function requestState(path: string, options: RequestInit): Promise<LetterState> {
+  const { body, response } = await request(path, options)
   if (!isState(body)) {
     if (hasStateFields(body)) {
       throw new Error('岁末来信的页面和宿主版本不一致。请完全退出并重新打开 DSH。')
@@ -61,24 +66,25 @@ async function request(path: string, options: RequestInit): Promise<LetterState>
 }
 
 export function getState(signal: AbortSignal) {
-  return request('/state', { signal })
+  return requestState('/state', { signal })
+}
+
+function post(body: string, signal: AbortSignal): RequestInit {
+  return { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Year-End-Letter': '1' }, body, signal }
 }
 
 export function postCommand(command: Command, signal: AbortSignal) {
   let path = '/' + command.kind
-  if (command.kind === 'resume' || command.kind === 'delete') path = '/tasks/' + encodeURIComponent(command.id) + '/' + command.kind
+  if (command.kind === 'resume' || command.kind === 'delete') {
+    path = '/tasks/' + encodeURIComponent(command.id) + '/' + command.kind
+  }
   if (command.kind === 'task') path = '/tasks/' + encodeURIComponent(command.id) + '/' + command.action
   if (command.kind === 'discover') path = '/sources/discover'
   const body = JSON.stringify('input' in command ? command.input : {})
   if (command.kind === 'prepare' && new Blob([body]).size > MAX_REQUEST_BYTES) {
     throw new Error('读取配置文件过大，请选择较小的 JSON 文件')
   }
-  return request(path, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-Year-End-Letter': '1' },
-    body,
-    signal,
-  })
+  return requestState(path, post(body, signal))
 }
 
 export function rankingActive(rank?: RankJob) {

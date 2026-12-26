@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
-import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
 import { characters } from './workflow-model.js'
 
 export interface ChatPart {
@@ -175,7 +175,16 @@ function describe({ file, offset, firstLine, lastLine, previousDate }: ChatRange
 
 // Keep offsets, not transcript bodies, in the plan. A boundary in a very long
 // message retains its original line number and a distinct UTF-8 byte offset.
-export async function planBatches(files: ChatFile[], room: number, signal: AbortSignal) {
+export function lineTag(text: string, source: number, line: number) {
+  return /^[^>\r\n]+ \d\d:\d\d:\d\d:\r?(?:\n)?$/u.test(text) ? '〔' + source + ':' + line + '〕' : ''
+}
+
+export function markSpeakers(part: ChatPart) {
+  const text = part.text.split('\n').map((value, i) => lineTag(value, part.source, part.firstLine + i) + value).join('\n')
+  return { ...part, text }
+}
+
+export async function planBatches(files: ChatFile[], room: number, signal: AbortSignal, withLabels = false) {
   const batches: ChatRange[][] = []
   let ranges: ChatRange[] = []
   let used = 0
@@ -211,7 +220,8 @@ export async function planBatches(files: ChatFile[], room: number, signal: Abort
       if (heading && date && heading.slice(0, 7) !== date.slice(0, 7)) flush()
       if (heading) date = heading
       else nonempty ||= text.trim().length > 0
-      const cost = escapedLength(text)
+      const label = withLabels && atStart && ends ? lineTag(text, file.source, line) : ''
+      const cost = escapedLength(text) + label.length
       if (range) {
         const extra = String(line).length - String(range.lastLine).length
         if (headerSize + extra + bodySize + cost > room) flush()
@@ -328,7 +338,7 @@ export async function readNote(file: string, signal: AbortSignal) {
 }
 
 export async function saveNote(file: string, text: string, signal: AbortSignal) {
-  const temporary = file + '.' + randomUUID() + '.tmp'
+  const temporary = join(dirname(file), '.' + randomUUID() + '.tmp')
   try {
     await writeFile(temporary, text, { encoding: 'utf8', flag: 'wx', mode: 0o600, signal })
     signal.throwIfAborted()

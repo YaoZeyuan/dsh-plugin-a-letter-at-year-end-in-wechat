@@ -28,6 +28,8 @@ interface Context extends DshModelContext {
 interface Configuration {
   dataDir?: string
   scanLocal?: boolean
+  /** Set false to keep the manual manifest fallback and avoid reading Weixin.exe memory. */
+  automaticKeys?: boolean
   analyticsOrigin?: string
 }
 
@@ -80,6 +82,7 @@ export function apply(ctx: Context, config: Configuration = {}): void {
       dataDir,
       generate: input => generateLetter(ctx, input),
       ...(config.scanLocal === false ? { discover: async () => [] } : {}),
+      ...(config.automaticKeys === false ? { automaticKeys: async () => ({ state: 'none' as const }) } : {}),
     }, openLocalFile, config.analyticsOrigin ?? 'https://a-letter-at-year-end.yaozeyuan.online')
     try {
       const unregister = ctx.webServer.register({

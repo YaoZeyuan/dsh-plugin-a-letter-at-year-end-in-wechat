@@ -95,4 +95,6 @@ export interface LetterState {
   tasks: TaskSummary[]
   savedLetters: TaskSummary[]
   prepareFileRequired?: true
+  /** Safe explanation shown when automatic key retrieval needs the manual manifest fallback. */
+  prepareNotice?: string
 }

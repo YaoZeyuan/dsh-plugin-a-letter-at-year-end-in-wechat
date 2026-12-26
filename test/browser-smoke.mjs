@@ -239,7 +239,7 @@ try {
   if (manual) {
     assert.equal(prepared.prepareFileRequired, true, '找不到现有配置时应要求选择文件')
     assert.equal(prepared.verified, undefined)
-    const picker = panel.getByRole('dialog', { name: '选择已有授权读取配置' })
+    const picker = panel.getByRole('dialog', { name: '未能自动取得读取密钥' })
     await picker.waitFor()
     await picker.getByRole('button', { name: '选择配置文件', exact: true }).waitFor()
     const [explicit] = await Promise.all([

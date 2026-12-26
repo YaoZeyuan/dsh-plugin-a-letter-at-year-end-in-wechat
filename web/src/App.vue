@@ -251,14 +251,17 @@ function onTaskAction(id: string, action: TaskAction) {
     </RouterView>
     <dialog ref="prepareDialog" class="panel prepare-dialog" aria-labelledby="prepare-heading" aria-describedby="prepare-copy"
       @close="resetPrepare" @cancel="operation && $event.preventDefault()">
-      <h2 id="prepare-heading">{{ prepareNeedsFile ? '选择已有授权读取配置' : '授权读取微信聊天记录' }}</h2>
+      <h2 id="prepare-heading">{{ prepareNeedsFile ? '未能自动取得读取密钥' : '授权读取微信聊天记录' }}</h2>
       <div id="prepare-copy" class="prepare-copy">
         <template v-if="prepareNeedsFile">
-          <p>请为 <strong>{{ prepareAccount?.label }}</strong> 选择你已有的授权读取配置 JSON 文件。</p>
+          <p>未能为 <strong>{{ prepareAccount?.label }}</strong> 自动取得可用的数据库读取密钥。</p>
+          <p v-if="state?.prepareNotice">{{ state.prepareNotice }}</p>
+          <p>请确认微信已登录并保持运行，取消后重新点击「准备读取数据」；也可以选择已有的授权读取配置 JSON 文件继续。</p>
         </template>
         <template v-else>
           <p>准备后，岁末来信可以读取 <strong>{{ prepareAccount?.label }}</strong> 的本机微信聊天记录。</p>
-          <p>如果使用已有的授权配置，插件只读取一次其中的密钥，并将本次会话使用的密钥保留在内存。停止服务或重启电脑后，这份内存副本会消失。再次读取时需要重新授权。</p>
+          <p>同意后，岁末来信会先验证并复用本机保存的数据库密钥缓存。需要补充时，会在 Windows 上以只读方式扫描正在运行的微信进程内存，只识别并逐库校验数据库密钥，不保留其他内存内容，也不会把密钥发送到网络。通过的密钥保存在本机插件数据目录，供下次自动复用。</p>
+          <p>每次启动服务后，读取聊天资料仍需重新授权。使用已有的授权配置时，只将本次会话使用的密钥保留在内存。</p>
           <p>只有点击生成来信后，岁末来信才会将导出的聊天内容交给 DSH 当前模型。使用远程模型时，内容会发送至其服务商。</p>
         </template>
       </div>

@@ -115,6 +115,7 @@ try {
         '  config:'
         "    dataDir: $dataJson"
         '    scanLocal: false'
+        '    automaticKeys: false'
     ), [Text.UTF8Encoding]::new($false))
 
     # Run the desktop installation's CLI directly so the returned process is the one we started.

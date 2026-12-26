@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, normalize } from 'node:path'
+import { prepareAutomaticReading, type AutomaticReadingResult } from '../reader/dist/accounts/automatic-keys.js'
 import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
 import { renderLetter } from './letter-html.js'
@@ -13,6 +14,7 @@ import type {
 export const MATERIALS = '聊天记录'
 export const LETTER = '来信.html'
 const manifestLimit = 4 * 1024 * 1024
+const preparationTimeout = 120_000
 export const isId = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
 
@@ -179,11 +181,14 @@ interface Backend {
     options: WorkOptions<ExportProgress>): Promise<unknown>
 }
 
+type AutomaticKeys = (source: ReadSource, signal: AbortSignal) => Promise<AutomaticReadingResult>
+
 interface ServiceOptions {
   dataDir: string
   generate: (input: LetterInput) => Promise<string>
   backend?: Backend
   discover?: () => Promise<StoredSource[]>
+  automaticKeys?: AutomaticKeys
 }
 
 interface ActiveTask {
@@ -198,6 +203,7 @@ export class LetterService {
   #generate: ServiceOptions['generate']
   #backend: Backend
   #discover: NonNullable<ServiceOptions['discover']>
+  #automaticKeys: AutomaticKeys
   #discovered: StoredSource[] = []
   #sources: StoredSource[] = []
   #profiles = new Map<string, AccountProfile>()
@@ -207,18 +213,20 @@ export class LetterService {
   #verified: LetterState['verified']
   #prepared?: ReadSource & { id: string }
   #preparing?: AbortController
+  #prepareNotice?: string
   #rank: RankJob | undefined
   #running = false
   #validating = false
   #active: ActiveTask | undefined
   #mutations: Promise<unknown> = Promise.resolve()
 
-  constructor({ dataDir, generate, backend = data, discover = discoverSources }: ServiceOptions) {
+  constructor({ dataDir, generate, backend = data, discover = discoverSources, automaticKeys }: ServiceOptions) {
     if (!isAbsolute(dataDir)) throw new Error('岁末来信数据目录须为绝对路径')
     this.#root = dataDir
     this.#generate = generate
     this.#backend = backend
     this.#discover = discover
+    this.#automaticKeys = automaticKeys ?? ((source, signal) => prepareAutomaticReading(source, dataDir, signal))
   }
 
   #folder(id: string): string { return join(this.#root, 'tasks', id) }
@@ -268,6 +276,7 @@ export class LetterService {
   #clearPreparation() {
     this.#prepared?.manifestBytes?.fill(0)
     this.#prepared = this.#verified = this.#rank = undefined
+    this.#prepareNotice = undefined
   }
 
   #source() {
@@ -301,7 +310,8 @@ export class LetterService {
       sources: this.#running ? this.#accounts().map(({ id, account, label }) => ({
         id, account, label, ...this.#profiles.get(id),
       })) : [],
-      selectedId: this.#selected, verified, validating: this.#validating, rank: this.#rank, tasks, savedLetters,
+      selectedId: this.#selected, verified, validating: this.#validating, prepareNotice: this.#prepareNotice,
+      rank: this.#rank, tasks, savedLetters,
     }
   }
 
@@ -413,35 +423,88 @@ export class LetterService {
     this.#selected = source.id
     this.#clearPreparation()
     const controller = new AbortController()
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(preparationTimeout)])
     this.#preparing = controller
     this.#validating = true
     let bytes: Buffer | undefined
+    let prepared: ReadSource & { id: string } | undefined
+    let verifiedResult: AccountProfile | undefined
+    let fallback: string | undefined
+    const fallbackNotice = (note?: string) => !note || note === '未找到需要密钥的加密数据库。'
+      ? '未能自动取得数据库密钥，请确认微信已登录并保持运行后重试，或选择已有的授权读取配置。'
+      : note
     try {
-      if (typeof input.manifestText === 'string') bytes = Buffer.from(input.manifestText, 'utf8')
-      else {
+      if (manual) {
+        bytes = Buffer.from(input.manifestText as string, 'utf8')
+        prepared = { id: source.id, account: source.account, databasePath: source.databasePath, manifestBytes: bytes }
+        verifiedResult = await this.#backend.verifySource(prepared, { signal })
+      } else {
+        let configuredFailed = false
+        let notice: string | undefined
         const path = source.manifestPath ?? this.#sources.find(item => item.manifestPath && sameSource(item, source))?.manifestPath
-        if (path) bytes = await readManifest(path, signal)
+        if (path) {
+          try {
+            bytes = await readManifest(path, signal)
+            prepared = { id: source.id, account: source.account, databasePath: source.databasePath, manifestBytes: bytes }
+            verifiedResult = await this.#backend.verifySource(prepared, { signal })
+          } catch (error) {
+            if (signal.aborted) throw error
+            bytes?.fill(0)
+            bytes = undefined
+            prepared = undefined
+            configuredFailed = true
+            notice = message(error, '已登记的读取配置暂不可用')
+          }
+        }
+        if (!verifiedResult) {
+          let automatic: AutomaticReadingResult | undefined
+          try {
+            automatic = await this.#automaticKeys({ account: source.account, databasePath: source.databasePath }, signal)
+          } catch (error) {
+            if (signal.aborted) throw error
+            fallback = fallbackNotice(message(error, '未能自动读取本机数据库密钥'))
+          }
+          signal.throwIfAborted()
+          if (!fallback) {
+            if (automatic?.state === 'ready') {
+              bytes = automatic.manifestBytes
+              notice = automatic.note ?? notice
+            } else if (automatic?.state === 'incomplete' || configuredFailed) {
+              fallback = fallbackNotice(automatic?.note ?? notice)
+            } else {
+              notice = automatic?.note ?? notice
+            }
+          }
+          if (!fallback) {
+            prepared = { id: source.id, account: source.account, databasePath: source.databasePath, ...(bytes ? { manifestBytes: bytes } : {}) }
+            try {
+              verifiedResult = await this.#backend.verifySource(prepared, { signal })
+            } catch (error) {
+              if (signal.aborted) throw error
+              fallback = fallbackNotice(message(error, notice ?? '未能自动验证本机微信资料'))
+            }
+          }
+        }
       }
-      signal.throwIfAborted()
-      const prepared = { id: source.id, account: source.account, databasePath: source.databasePath, manifestBytes: bytes }
-      const verified = await this.#backend.verifySource(prepared, { signal })
-      signal.throwIfAborted()
-      this.#rememberProfile(source, verified)
-      this.#verified = { id: source.id, label: this.#profiles.get(source.id)?.label || verified.label || source.label }
-      this.#prepared = prepared
-      bytes = undefined
+      if (verifiedResult && prepared) {
+        signal.throwIfAborted()
+        this.#rememberProfile(source, verifiedResult)
+        this.#verified = { id: source.id, label: this.#profiles.get(source.id)?.label || verifiedResult.label || source.label }
+        this.#prepared = prepared
+        bytes = undefined
+      }
     } catch (error) {
       if (signal.aborted) fail(409, '本次读取准备已取消或超时，请重新授权')
-      if (!manual) {
-        this.#validating = false
-        return { ...this.state(), prepareFileRequired: true }
-      }
-      fail(422, message(error, '无法使用所选读取清单，请核对账号和资料'))
+      if (!manual) fallback = fallbackNotice(message(error, '未能取得可用的数据库密钥'))
+      else fail(422, message(error, '无法使用所选读取清单，请核对账号和资料'))
     } finally {
       bytes?.fill(0)
       this.#validating = false
       this.#preparing = undefined
+    }
+    if (fallback) {
+      this.#prepareNotice = fallback.slice(0, 350)
+      return { ...this.state(), prepareFileRequired: true }
     }
     return this.state()
   }

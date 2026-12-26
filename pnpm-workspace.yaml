@@ -1,3 +1,4 @@
 allowBuilds:
   better-sqlite3-multiple-ciphers: false
   esbuild: true
+  koffi: false

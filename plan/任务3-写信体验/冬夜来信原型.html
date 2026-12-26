@@ -347,7 +347,7 @@ function letterHTML(s){
 }
 function read(s,from='home'){
  reading=s;returnTo=from;
- draw('read',`<section class="reading"><nav class="readbar">${btn(from,from==='history'?'返回历史来信':'回到书桌','back','back')}${btn('download','保存这封信','back','save')}</nav>
+ draw('read',`<section class="reading"><nav class="readbar">${btn(from,from==='history'?'返回信笺列表':'回到书桌','back','back')}${btn('download','保存这封信','back','save')}</nav>
  <article class="paper letter">${stamp(yearsOf(s))}${letterHTML(s)}</article></section>`)
 }
 function download(){

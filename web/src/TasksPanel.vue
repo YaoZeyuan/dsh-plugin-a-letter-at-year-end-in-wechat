@@ -312,7 +312,7 @@ onMounted(() => {
       <template v-if="preview">
         <header class="letter-preview-header">
           <button class="text-link" aria-label="关闭预览" type="button" autofocus @click="previewDialog?.close()">
-            <span aria-hidden="true">←</span> {{ detail ? '返回信封' : history ? '返回历史来信' : '返回写信记录' }}
+            <span aria-hidden="true">←</span> {{ detail ? '返回信封' : history ? '返回信笺列表' : '返回写信记录' }}
           </button>
           <a class="text-link" :href="letterUrl(preview, true)" download="来信.html">
             <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.5"

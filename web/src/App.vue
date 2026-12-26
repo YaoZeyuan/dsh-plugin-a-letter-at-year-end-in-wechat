@@ -10,7 +10,7 @@ import TasksPanel from './TasksPanel.vue'
 import { useDirectoryPicker } from './useDirectoryPicker.js'
 import { useLetterService } from './useLetterService.js'
 
-const { state, operation, error, act } = useLetterService()
+const { state, operation, error, statusError, refresh, act } = useLetterService()
 const { embedded, picking, pick } = useDirectoryPicker()
 const route = useRoute()
 const router = useRouter()
@@ -37,8 +37,11 @@ const accountStatus = computed(() => {
   if (operation.value === 'prepare' || state.value?.validating) return '正在准备读取'
   return verified.value ? '已准备读取' : ''
 })
-const bootStatus = computed(() => operation.value === 'start' ? '正在启动服务'
-  : state.value ? '本机服务未启动' : '正在检查服务状态')
+const bootStatus = computed(() => {
+  if (operation.value === 'start') return '正在启动服务'
+  if (state.value) return '本机服务未启动'
+  return statusError.value ? '未能读取服务状态' : '正在检查服务状态'
+})
 
 watch(state, snapshot => {
   if (!snapshot?.running) {
@@ -177,11 +180,14 @@ function onTaskAction(id: string, action: TaskAction) {
       <button v-if="state?.running" id="stop" class="button quiet" type="button"
         :disabled="!!operation || picking" @click="stop">停止服务</button>
     </header>
-    <p v-if="error && !prepareId" id="page-error" class="notice error" role="alert">{{ error }}</p>
+    <p v-if="statusError || (error && !prepareId)" id="page-error" class="notice error" role="alert">
+      {{ statusError || error }}
+    </p>
     <RouterView v-slot="{ Component }">
       <template v-if="!state?.running">
         <component :is="route.name === 'boot' ? Component : BootPanel" :status="bootStatus"
-          :disabled="!state || !!operation" @start="act({ kind: 'start' })" />
+          :disabled="!state || !!operation" :can-retry="!state && !!statusError"
+          @start="act({ kind: 'start' })" @retry="refresh" />
         <TasksPanel v-if="state?.savedLetters.length" :tasks="state.savedLetters" :verified="false" :history="true"
           :busy="false" :submitting="!!operation" @action="onTaskAction" />
       </template>

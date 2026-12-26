@@ -23,9 +23,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null
 }
 
-function isState(body: unknown): body is LetterState {
+function hasStateFields(body: unknown): body is Record<string, unknown> {
   return isRecord(body) && typeof body.running === 'boolean' && Array.isArray(body.sources) &&
-    Array.isArray(body.tasks) && Array.isArray(body.savedLetters)
+    Array.isArray(body.tasks)
+}
+
+function isState(body: unknown): body is LetterState {
+  return hasStateFields(body) && Array.isArray(body.savedLetters)
 }
 
 async function request(path: string, options: RequestInit): Promise<LetterState> {
@@ -35,11 +39,21 @@ async function request(path: string, options: RequestInit): Promise<LetterState>
     ...options,
   })
   const body: unknown = await response.json().catch(() => null)
-  if (!response.ok || !isState(body)) {
+  if (!response.ok) {
     const error = isRecord(body) && typeof body.error === 'string'
       ? body.error
       : '请求失败（HTTP ' + response.status + '）'
     throw new Error(error)
+  }
+  if (!isState(body)) {
+    if (hasStateFields(body) && !('savedLetters' in body)) {
+      throw new Error('岁末来信的页面和宿主版本不一致。请完全退出并重新打开 DSH。')
+    }
+    const mediaType = response.headers.get('content-type') ?? ''
+    if (mediaType.includes('text/html')) {
+      throw new Error('状态接口返回了网页。请在 DSH 中重载岁末来信插件后重试。')
+    }
+    throw new Error('岁末来信返回了无效的服务状态。请重载插件后重试。')
   }
   return body
 }

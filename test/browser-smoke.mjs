@@ -164,13 +164,13 @@ try {
     await tab.waitFor()
     await iframe.waitFor()
     assert.equal(new URL(await iframe.getAttribute('src'), page.url()).href, pageUrl.href, '右侧面板使用同源岁末来信页面')
-    await panel.getByText('本机服务未启动').waitFor()
+    await panel.locator('#start:enabled').waitFor()
     assert.equal(await panel.getByRole('link', { name: /返回 DSH/u }).count(), 0, '右侧预览不应显示返回 DSH 的链接')
     await assertChatPreserved()
 
     const originalFrame = await iframe.elementHandle()
     await entry.click()
-    await panel.getByText('本机服务未启动').waitFor()
+    await panel.locator('#start:enabled').waitFor()
     assert.equal(await tab.count(), 1, '重复点击应复用右侧标签')
     assert.equal(await iframe.count(), 1, '重复点击应复用面板')
     assert.ok(await originalFrame.evaluate(element => element.isConnected), '重复点击后原面板应继续挂载')
@@ -180,7 +180,7 @@ try {
     await rightPane.locator('[data-textpreview-url$="/' + preview.previewName + '"]')
       .getByText(preview.previewBody, { exact: true }).waitFor()
     await entry.click()
-    await panel.getByText('本机服务未启动').waitFor()
+    await panel.locator('#start:enabled').waitFor()
     assert.equal(await preview.previewTab.count(), 1, '切换插件后原有 DSH 文件预览应继续保留')
 
     await rightPane.locator('[data-dockkit-add-tab]').first().click()
@@ -190,7 +190,7 @@ try {
     await otherTab.first().waitFor()
     const otherTabId = await otherTab.first().getAttribute('data-dockkit-tab')
     await entry.click()
-    await panel.getByText('本机服务未启动').waitFor()
+    await panel.locator('#start:enabled').waitFor()
     assert.equal(await otherTab.first().getAttribute('data-dockkit-tab'), otherTabId, '原有右侧标签应继续保留')
     await assertChatPreserved()
   } catch (error) {
@@ -353,7 +353,7 @@ try {
   await letterPage.close()
 
   await panel.getByRole('button', { name: '停止服务', exact: true }).click()
-  await panel.getByText('本机服务未启动').waitFor()
+  await panel.locator('#start:enabled').waitFor()
   await panel.getByRole('heading', { name: '历史来信', exact: true }).waitFor()
   const historyDownload = panel.getByRole('link', { name: '下载 HTML', exact: true })
   await historyDownload.waitFor()
@@ -370,7 +370,7 @@ try {
   await tab.waitFor({ state: 'detached' })
   await iframe.waitFor({ state: 'detached' })
   await entry.click()
-  await panel.getByText('本机服务未启动').waitFor()
+  await panel.locator('#start:enabled').waitFor()
   await panel.getByRole('heading', { name: '历史来信', exact: true }).waitFor()
   await historyDownload.waitFor()
 

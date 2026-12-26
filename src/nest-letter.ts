@@ -28,6 +28,9 @@ const assetTypes: Readonly<Record<string, string | undefined>> = {
 }
 
 type ServiceOptions = ConstructorParameters<typeof LetterService>[0]
+type HostOptions = Omit<ServiceOptions, 'startSupported'> & {
+  runtime?: Pick<NodeJS.Process, 'platform' | 'arch'>
+}
 type OpenFile = (target: string) => Promise<void>
 type Input = Record<string, unknown>
 type Lifetime = { stopping: boolean; analyticsOrigin?: string }
@@ -125,7 +128,8 @@ class LetterPageController {
   async index(@Req() request: IncomingMessage, @Res() response: ServerResponse): Promise<void> {
     const path = pathname(request)
     if (path === PREFIX) {
-      response.writeHead(302, { Location: PREFIX + '/' })
+      const { search } = new URL(request.url ?? '/', 'http://localhost')
+      response.writeHead(302, { Location: PREFIX + '/' + search })
       response.end()
       return
     }
@@ -315,7 +319,9 @@ function dispatch(express: RequestListener, request: IncomingMessage, response: 
   })
 }
 
-export async function createLetterApplication(options: ServiceOptions, openFile: OpenFile, analyticsOrigin?: string) {
+export async function createLetterApplication({ runtime = process, ...options }: HostOptions,
+  openFile: OpenFile, analyticsOrigin?: string) {
+  const startSupported = runtime.platform === 'win32' && runtime.arch === 'x64'
   const url = analyticsOrigin && URL.parse(analyticsOrigin)
   const origin = url && url.protocol === 'https:' && url.pathname === '/' && !url.search && !url.hash &&
     !url.username && !url.password ? url.origin : undefined
@@ -329,7 +335,7 @@ export async function createLetterApplication(options: ServiceOptions, openFile:
     next()
   })
   // Only DSH listens. Nest owns the controllers and providers behind its authenticated route.
-  const app = await NestFactory.create(LetterModule.forHost(options, openFile, lifetime), adapter, {
+  const app = await NestFactory.create(LetterModule.forHost({ ...options, startSupported }, openFile, lifetime), adapter, {
     logger: false,
     abortOnError: false,
     bodyParser: false,

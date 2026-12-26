@@ -209,6 +209,7 @@ type AutomaticKeys = (source: ReadSource, signal: AbortSignal) => Promise<Automa
 
 interface ServiceOptions {
   dataDir: string
+  startSupported?: boolean
   conversation?: LetterConversation
   quickWriter?: { available(): boolean; write(input: LetterInput): Promise<string> }
   backend?: Backend
@@ -225,6 +226,7 @@ interface ActiveTask {
 
 export class LetterService {
   #root: string
+  readonly #startSupported: boolean
   #conversation: ServiceOptions['conversation']
   #quickWriter: ServiceOptions['quickWriter']
   #hasFont = false
@@ -247,9 +249,12 @@ export class LetterService {
   #active: ActiveTask | undefined
   #mutations: Promise<unknown> = Promise.resolve()
 
-  constructor({ dataDir, conversation, quickWriter, backend = data, discover = discoverSources, automaticKeys }: ServiceOptions) {
+  constructor({
+    dataDir, startSupported = true, conversation, quickWriter, backend = data, discover = discoverSources, automaticKeys,
+  }: ServiceOptions) {
     if (!isAbsolute(dataDir)) throw new Error('岁末来信数据目录须为绝对路径')
     this.#root = dataDir
+    this.#startSupported = startSupported
     this.#conversation = conversation
     this.#quickWriter = quickWriter
     this.#backend = backend
@@ -338,6 +343,7 @@ export class LetterService {
         sessionId: handoff?.accepted ? handoff.sessionId : undefined }))
     return {
       running: this.#running,
+      startSupported: this.#startSupported,
       sources: this.#running ? this.#accounts().map(({ id, account, label }) => ({
         id, account, label, ...this.#profiles.get(id),
       })) : [],
@@ -405,6 +411,7 @@ export class LetterService {
   }
 
   async #start() {
+    if (!this.#startSupported) fail(501, '岁末来信目前仅支持在 Windows x64 上启动')
     if (this.#running) return
     await mkdir(join(this.#root, 'tasks'), { recursive: true, mode: 0o700 })
     const sources = await readJson(join(this.#root, 'sources.json'), [])

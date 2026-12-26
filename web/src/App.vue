@@ -14,6 +14,11 @@ const { state, operation, error, statusError, refresh, act } = useLetterService(
 const { embedded, picking, pick } = useDirectoryPicker()
 const route = useRoute()
 const router = useRouter()
+const previewConstruction = computed(() => route.query.preview === 'construction')
+const construction = computed(() => previewConstruction.value || state.value?.startSupported === false)
+const showBoot = computed(() => construction.value || !state.value?.running)
+const historyPanel = ref<HTMLElement>()
+const hasHistory = computed(() => !previewConstruction.value && !!state.value?.savedLetters.length)
 const sourceForm = reactive({ account: '', databasePath: '', manifestPath: '' })
 const details = ref<HTMLDetailsElement>()
 const chosenAccount = ref('')
@@ -42,7 +47,7 @@ const accountStatus = computed(() => {
 })
 const bootStatus = computed(() => {
   if (operation.value === 'start') return '正在启动服务'
-  if (state.value) return '本机服务未启动'
+  if (state.value) return '这一年，你过得还好吗？'
   return statusError.value ? '未能读取服务状态' : '正在检查服务状态'
 })
 
@@ -57,7 +62,7 @@ watch(state, snapshot => {
   }
 }, { flush: 'sync' })
 
-watch(() => state.value?.running && route.name === 'boot', active => {
+watch(() => !showBoot.value && route.name === 'boot', active => {
   if (active) void router.replace({ name: 'workspace' })
 })
 
@@ -230,24 +235,27 @@ async function onTaskAction(id: string, action: TaskAction) {
 </script>
 
 <template>
-  <main class="shell">
-    <header v-if="!embedded || state?.running" class="topbar" :class="{ 'topbar-embedded': embedded }">
+  <main :class="showBoot ? 'boot-shell' : 'shell'">
+    <header v-if="!embedded || !showBoot" class="topbar" :class="{ 'topbar-embedded': embedded }">
       <a v-if="!embedded" class="back-link" href="/">← 返回 DSH</a>
-      <button v-if="state?.running" id="stop" class="button quiet" type="button"
+      <button v-if="!showBoot" id="stop" class="button quiet" type="button"
         :disabled="!!operation || picking" @click="stop">停止服务</button>
     </header>
-    <p v-if="statusError || (error && !prepareId)" id="page-error" class="notice error" role="alert">
+    <p v-if="!showBoot && (statusError || (error && !prepareId))" id="page-error" class="notice error" role="alert">
       {{ statusError || error }}
     </p>
     <RouterView v-slot="{ Component }">
-      <template v-if="!state?.running">
+      <template v-if="showBoot">
         <component :is="route.name === 'boot' ? Component : BootPanel" :status="bootStatus"
+          :construction="construction" :error="previewConstruction ? '' : statusError || error" :has-history="hasHistory"
           :disabled="!state || !!operation" :can-retry="!state && !!statusError"
-          @start="act({ kind: 'start' })" @retry="refresh" />
-        <TasksPanel v-if="state?.savedLetters.length" :tasks="state.savedLetters" :verified="false" :history="true"
-          :busy="false" :submitting="!!operation" @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
+          @start="act({ kind: 'start' })" @retry="refresh" @history="historyPanel?.focus()" />
+        <div v-if="hasHistory && state" ref="historyPanel" class="shell boot-history" tabindex="-1">
+          <TasksPanel :tasks="state.savedLetters" :verified="false" :history="true"
+            :busy="false" :submitting="!!operation" @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
+        </div>
       </template>
-      <div v-else-if="route.name !== 'boot'" id="workspace">
+      <div v-else-if="state && route.name !== 'boot'" id="workspace">
         <header class="page-heading">
           <div>
             <h1>岁末来信</h1>

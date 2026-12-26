@@ -106,6 +106,7 @@ export interface Task extends TaskSummary {
 
 export interface LetterState {
   running: boolean
+  startSupported: boolean
   sources: AccountSummary[]
   selectedId?: string
   verified?: Pick<AccountSummary, 'id' | 'label'>

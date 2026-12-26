@@ -30,7 +30,7 @@ function hasStateFields(body: unknown): body is Record<string, unknown> {
 }
 
 function isState(body: unknown): body is LetterState {
-  return hasStateFields(body) && Array.isArray(body.savedLetters)
+  return hasStateFields(body) && Array.isArray(body.savedLetters) && typeof body.startSupported === 'boolean'
 }
 
 async function request(path: string, options: RequestInit): Promise<LetterState> {
@@ -47,7 +47,7 @@ async function request(path: string, options: RequestInit): Promise<LetterState>
     throw new Error(error)
   }
   if (!isState(body)) {
-    if (hasStateFields(body) && !('savedLetters' in body)) {
+    if (hasStateFields(body)) {
       throw new Error('岁末来信的页面和宿主版本不一致。请完全退出并重新打开 DSH。')
     }
     const mediaType = response.headers.get('content-type') ?? ''

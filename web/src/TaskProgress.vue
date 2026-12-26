@@ -11,7 +11,7 @@ const phase = computed(() => {
       return { index: 0, text: '正在打开存档', progress, unit: '份会话材料' }
     }
     const writing = stage === 'writing'
-    return { index: 0, text: writing ? '正在保存聊天材料' : '正在确定收集范围',
+    return { index: 0, text: writing ? '正在保存信笺素材' : '正在确定收集范围',
       progress, unit: writing ? '条消息' : '个会话' }
   }
   if (quick?.status === 'writing') {

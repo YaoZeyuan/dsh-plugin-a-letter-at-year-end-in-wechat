@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
+import type { TaskSummary } from '../../src/contracts.js'
 import ArchivesPanel from './ArchivesPanel.vue'
 import AccountChoices from './AccountChoices.vue'
 import { MAX_REQUEST_BYTES, rankingActive, taskActive, type TaskAction } from './api.js'
@@ -197,16 +198,19 @@ function visitTask(id: string) {
   return router.push({ name: 'task', params: { taskId: id } })
 }
 
+function followTask(task: TaskSummary) {
+  // The service can fall back to a conversation after collecting the materials.
+  if (task.sessionId) openSession(task.sessionId)
+  else if (taskActive(task)) autoOpen.value = task.id
+}
+
 async function startTask(command: { kind: 'export'; input: Collect } | { kind: 'resume'; id: string; input: { mode: WritingMode } }) {
   const previous = new Set(state.value?.tasks.map(task => task.id))
   const result = await act(command)
   const created = result?.tasks.find(task => !previous.has(task.id))
   if (!created) return
   await visitTask(created.id)
-  if (command.input.mode === 'free') {
-    if (created.sessionId) openSession(created.sessionId)
-    else if (taskActive(created)) autoOpen.value = created.id
-  }
+  if (command.input.mode) followTask(state.value?.tasks.find(task => task.id === created.id) ?? created)
 }
 
 function exportGroups(input: Collect) { return startTask({ kind: 'export', input }) }
@@ -256,11 +260,10 @@ function openSession(sessionId: string) {
 }
 
 async function onTaskAction(id: string, action: TaskAction) {
+  const previousSession = state.value?.tasks.find(task => task.id === id)?.sessionId
   const result = await act({ kind: 'task', id, action })
-  if (action !== 'handoff' || !result) return
-  const sessionId = result?.tasks.find(task => task.id === id)?.sessionId
-  if (sessionId) openSession(sessionId)
-  else if (result.tasks.some(task => task.id === id && taskActive(task))) autoOpen.value = id
+  const task = result?.tasks.find(task => task.id === id)
+  if (task && (action === 'handoff' || (action === 'quick' && !previousSession))) followTask(task)
 }
 </script>
 
@@ -301,6 +304,7 @@ async function onTaskAction(id: string, action: TaskAction) {
             查看写信进度 →
           </button>
           <RankingPanel :key="state.verified.id" :rank="state.rank" :busy="busy" :requesting="operation === 'rank'"
+            :quick-unavailable-reason="state.quickUnavailableReason"
             :quick-available="state.quickAvailable" :handoff-available="state.handoffAvailable"
             @rank="act({ kind: 'rank', input: $event })" @export="exportGroups" @error="error = $event">
             <template v-if="archives.length" #archives>
@@ -309,6 +313,7 @@ async function onTaskAction(id: string, action: TaskAction) {
           </RankingPanel>
         </article>
         <component v-else :is="Component" :tasks="state.tasks" :verified="true" :busy="busy" :recipient="state.verified.label"
+          :quick-unavailable-reason="state.quickUnavailableReason"
           :submitting="!!operation" :handoff-available="state.handoffAvailable" :quick-available="state.quickAvailable"
           @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
       </div>
@@ -323,9 +328,11 @@ async function onTaskAction(id: string, action: TaskAction) {
         </div>
         <p v-if="error || statusError" class="notice error" role="alert">{{ error || statusError }}</p>
         <ArchivesPanel v-if="shelfTab === 'materials' && state.verified" :archives="archives" :busy="busy"
+          :quick-unavailable-reason="state.quickUnavailableReason"
           :quick-available="state.quickAvailable" :handoff-available="state.handoffAvailable"
           @folder="onTaskAction($event, 'folder')" @resume="resume" @remove="deleteArchive" />
         <TasksPanel v-else :key="shelfTab" :initial-version="initialVersion" :tasks="shelfTab === 'tasks' ? state.tasks : state.savedLetters"
+          :quick-unavailable-reason="state.quickUnavailableReason"
           :verified="shelfTab === 'tasks' && !!state.verified" :history="shelfTab === 'letters'" :busy="busy"
           :submitting="!!operation" :handoff-available="state.handoffAvailable" :quick-available="state.quickAvailable"
           @select-task="shelf?.close()" @action="onTaskAction" @open-session="openSession" @refresh="refresh" />

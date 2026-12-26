@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import type { RankJob } from '../../src/contracts.js'
 import PostalStamp from './PostalStamp.vue'
+import WritingModes from './WritingModes.vue'
 import { rankingActive, type Dates } from './api.js'
 import { count, errorText, letterDateRanges, letterYearRange, percentage } from './format.js'
 import { chooseByCount, chooseByCoverage, rankGroups, selectionCounts } from './selection.js'
@@ -13,6 +14,7 @@ const props = defineProps<{
   busy: boolean
   requesting: boolean
   quickAvailable?: boolean
+  quickUnavailableReason?: string
   handoffAvailable?: boolean
 }>()
 const emit = defineEmits<{
@@ -44,7 +46,7 @@ const customError = ref('')
 const search = ref('')
 const onlyChosen = ref(false)
 const selected = ref(new Set<string>())
-const mode = ref<WritingMode>('quick')
+const mode = ref<WritingMode>('free')
 const confirmation = ref<HTMLDialogElement>()
 
 const matches = computed(() => props.rank?.start === from.value && props.rank?.end === through.value)
@@ -57,7 +59,7 @@ const counts = computed(() => selectionCounts(groups.value, selection.value))
 const direct = computed(() => groups.value.filter(item => item.kind === 'private' && selection.value.has(item.id)).length)
 const chats = computed(() => counts.value.groups - direct.value)
 const canExport = computed(() => ready.value && !draft.value && counts.value.groups > 0 && !props.busy)
-const modeAvailable = computed(() => mode.value === 'quick' ? props.quickAvailable : props.handoffAvailable)
+const modeAvailable = computed(() => mode.value === 'quick' ? props.quickAvailable === true : props.handoffAvailable)
 const canWrite = computed(() => canExport.value && modeAvailable.value)
 const coverage = computed(() => counts.value.total
   ? percentage.format(Number(counts.value.covered) / Number(counts.value.total))
@@ -89,6 +91,7 @@ watch(() => ready.value ? props.rank?.id : undefined, id => {
 watch(canWrite, available => {
   if (!available) confirmation.value?.close()
 })
+watch(mode, () => confirmation.value?.close())
 
 function startRank() {
   if (running.value || props.busy) return
@@ -209,22 +212,8 @@ function exportGroups(write?: WritingMode) {
       </section>
       <section class="ruled" aria-labelledby="mode-heading">
         <h3 id="mode-heading">这封信，想怎么写？</h3>
-        <div class="modes" role="radiogroup" aria-labelledby="mode-heading">
-          <label class="mode">
-            <input v-model="mode" name="letter-mode" type="radio" value="quick"
-              aria-labelledby="quick-label" aria-describedby="quick-description">
-            <span><strong id="quick-label">快速模式</strong>
-              <span id="quick-description">我来读、摘记、写信。等写好了，你在这里拆信。</span>
-            </span>
-          </label>
-          <label class="mode">
-            <input v-model="mode" name="letter-mode" type="radio" value="free"
-              aria-labelledby="free-label" aria-describedby="free-description">
-            <span><strong id="free-label">自由模式</strong>
-              <span id="free-description">另开一段 DSH 对话。你可以补充往事，一起慢慢改。</span>
-            </span>
-          </label>
-        </div>
+        <WritingModes v-model="mode" name="letter-mode" :quick-available="quickAvailable"
+          :quick-unavailable-reason="quickUnavailableReason" :handoff-available="handoffAvailable" />
         <p class="note writing-note" role="status">
           <template v-if="!modeAvailable">
             {{ mode === 'quick' ? '当前 DSH 暂时无法使用快速模式。' : '当前 DSH 暂时无法打开写信对话。' }}你可以先收集材料。
@@ -291,11 +280,11 @@ function exportGroups(write?: WritingMode) {
       <dl>
         <div><dt>时间</dt><dd>{{ from }} 至 {{ through }}（北京时间）</dd></div>
         <div><dt>范围</dt><dd>{{ direct }} 个对话、{{ chats }} 个群聊，涵盖你 {{ coverage }} 的发言</dd></div>
-        <div><dt>写法</dt><dd>{{ mode === 'quick' ? '快速模式' : '自由模式' }}</dd></div>
+        <div><dt>写法</dt><dd>{{ mode === 'quick' ? '快速模式' : '自由模式 · DSH 对话' }}</dd></div>
       </dl>
       <div id="model-notice">
         <p>你选的聊天记录会保存在这台电脑上，其中也可能有对方或群友说过的话。</p>
-        <p v-if="mode === 'quick'">收集完成后，DSH 默认模型会自动阅读材料并写信。你可以在这里查看进度、拆信。</p>
+        <p v-if="mode === 'quick'">收集完成后，DSH 默认模型会分批阅读材料并写信。若届时读不到模型的输出上限，会改用 DSH 对话。</p>
         <p v-else>收集完成后，会自动打开一段新的 DSH 对话，由 DSH 阅读材料并写信。你可以在对话中补充细节、继续修改。</p>
         <p>如果你使用远程模型，参与写信的内容可能会发送给模型提供方。</p>
       </div>
@@ -327,14 +316,7 @@ input:not([type=radio], [type=checkbox]), select { min-width: 0; padding: 7px 10
 .text-link.subtle { color: var(--muted); }
 .scope { margin: 6px 0; color: #544133; font-size: 16px; line-height: 1.7; }
 .scope b { font: 400 23px Georgia, serif; color: var(--accent); }
-.modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 14px; }
-.mode { display: flex; align-items: flex-start; gap: 10px; cursor: pointer; border: 1px solid #c2a98b; border-radius: 4px; padding: 14px; }
-.mode strong { display: block; margin-bottom: 5px; font-size: 16px; font-weight: 500; }
-.mode span span { display: block; font-size: 13px; color: #705a46; line-height: 1.75; }
-input[type=checkbox], input[type=radio] { flex: none; margin: 0; width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
-.mode input { margin-top: 5px; }
-.mode:hover { border-color: #ba896a; }
-.mode:has(:checked) { background: #ecd5b44d; border-color: #a5563c; }
+input[type=checkbox] { flex: none; margin: 0; width: 17px; height: 17px; accent-color: var(--accent); cursor: pointer; }
 .writing-note { margin: 20px 0 0; }
 .actions { margin-top: 26px; gap: 10px 24px; }
 .writing-note + .actions { margin-top: 14px; }
@@ -365,8 +347,6 @@ dialog h2 { font: 400 30px/1.4 var(--heading); margin: 0; }
   #dates-heading { margin: 17px 0 10px; font-size: 32px; }
   .range { margin: 12px 0 14px; }
   .ruled { margin-top: 15px; padding-top: 15px; }
-  .modes { margin-top: 9px; }
-  .mode { padding: 10px; }
   .writing-note { margin-top: 13px; }
 }
 @media (max-height: 735px) {
@@ -375,7 +355,6 @@ dialog h2 { font: 400 30px/1.4 var(--heading); margin: 0; }
   .writing-note + .actions { margin-top: 10px; }
 }
 @media (max-width: 590px) {
-  .modes { grid-template-columns: minmax(0, 1fr); }
   .entry { gap: 8px; }
 }
 </style>

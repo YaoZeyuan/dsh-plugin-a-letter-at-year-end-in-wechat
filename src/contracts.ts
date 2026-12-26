@@ -52,6 +52,8 @@ export interface LetterProgress {
   stage: 'reading' | 'merging' | 'writing' | 'rendering'
   checked: number
   total: number
+  active?: number
+  round?: number
 }
 
 export interface LetterInput {
@@ -82,7 +84,7 @@ export interface RankJob {
 export interface QuickLetterSummary {
   status: 'writing' | 'completed' | 'failed' | 'cancelled'
   stage?: LetterProgress['stage']
-  progress?: { checked: number; total?: number }
+  progress?: { checked: number; total?: number; active?: number; round?: number }
   error?: string
   hasLetter: boolean
 }
@@ -121,6 +123,7 @@ export interface LetterState {
   tasks: TaskSummary[]
   savedLetters: TaskSummary[]
   quickAvailable?: boolean
+  quickUnavailableReason?: string
   handoffAvailable: boolean
   hasFont?: boolean
   prepareFileRequired?: true

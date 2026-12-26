@@ -4,7 +4,7 @@ import { homedir } from 'node:os'
 import { detectDesktopAccounts } from './desktop-accounts.js'
 import { join } from 'node:path'
 import type { LetterConversation, LetterInput } from './contracts.js'
-import { generateLetter, type DshModelContext } from './model.js'
+import { generateLetter, quickCapability, QuickUnavailableError, type DshModelContext } from './model.js'
 import { createLetterApplication, PREFIX, sendLetterError } from './nest-letter.js'
 import { fail } from './service.js'
 
@@ -41,7 +41,7 @@ interface Context {
   }
 }
 
-function quickLetterWriter(ctx: Context) {
+export function quickLetterWriter(ctx: Context) {
   const modelContext = (): DshModelContext | undefined => {
     const llm = ctx.get?.('llm')
     const agentDefaultModel = ctx.get?.('agentDefaultModel')
@@ -49,12 +49,46 @@ function quickLetterWriter(ctx: Context) {
       return { llm, agentDefaultModel }
     }
   }
+  // DSH may switch its default model while the panel is open. Cache only
+  // status checks for this exact route and never cache consent to start a job.
+  let cached: {
+    llm: DshModelContext['llm']
+    route: string
+    until: number
+    result: ReturnType<typeof quickCapability>
+  } | undefined
+  const unavailable = { available: false, reason: '暂时无法确认当前模型的输出上限，请使用 DSH 对话。' }
   return {
-    available: () => !!modelContext(),
-    write(input: LetterInput) {
+    async capability(force = false) {
       const model = modelContext()
-      if (!model) fail(503, '当前 DSH 未提供快速模式需要的模型服务')
-      return generateLetter(model, input)
+      const selected = model?.agentDefaultModel.currentSelection()
+      if (!model || !selected?.provider || !selected.model) {
+        cached = undefined
+        return unavailable
+      }
+      const route = JSON.stringify([selected.provider, selected.model])
+      if (!force && cached?.llm === model.llm && cached.route === route && cached.until > Date.now()) {
+        return cached.result
+      }
+      const signal = AbortSignal.timeout(5_000)
+      const result = Promise.race([
+        quickCapability(model, signal).catch(() => unavailable),
+        new Promise<typeof unavailable>(resolve => signal.addEventListener('abort', () => resolve(unavailable), { once: true })),
+      ])
+      cached = { llm: model.llm, route, until: Date.now() + 15_000, result }
+      return result
+    },
+    async write(input: LetterInput) {
+      try {
+        const model = modelContext()
+        if (!model) throw new QuickUnavailableError(unavailable.reason)
+        return await generateLetter(model, input)
+      } catch (error) {
+        // A submit-time check can go stale while materials are collected.
+        // The next panel refresh must probe the route again after fallback.
+        if (error instanceof QuickUnavailableError) cached = undefined
+        throw error
+      }
     },
   }
 }

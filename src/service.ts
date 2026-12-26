@@ -8,7 +8,7 @@ import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
 import { fallbackLetterFont, importLetterFont, letterFontFile } from './letter-font.js'
 import { renderLetter } from './letter-html.js'
-import { copyArchivedMaterials } from './model.js'
+import { copyArchivedMaterials, QuickUnavailableError } from './model.js'
 import { discoverSources, discoverSourcesAt } from './local-sources.js'
 import type {
   AccountProfile, AnnualBounds, ExportProgress, LetterConversation, LetterInput, LetterState, QuickLetterSummary, RankGroup,
@@ -18,6 +18,8 @@ import type {
 export const MATERIALS = '聊天记录'
 export const LETTER = '来信.html'
 const QUICK = '快速版'
+const QUICK_DRAFT = '来信.md'
+const NO_QUICK = '暂时无法确认当前模型的输出上限，请使用 DSH 对话。'
 const LETTER_PROMPT = '写信提示词.md'
 const manifestLimit = 4 * 1024 * 1024
 const preparationTimeout = 120_000
@@ -167,6 +169,18 @@ function isSessionId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value)
 }
 
+function storedProgress(value: unknown): QuickLetterSummary['progress'] {
+  if (!isRecord(value)) return
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  if (!count(value.checked)) return
+  return {
+    checked: value.checked,
+    ...(count(value.total) ? { total: value.total } : {}),
+    ...(count(value.round) ? { round: value.round } : {}),
+    ...(count(value.active) ? { active: 0 } : {}),
+  }
+}
+
 function readQuickLetter(value: unknown): QuickLetterSummary | undefined {
   if (!isRecord(value)) return
   const { status, stage, error } = value
@@ -174,6 +188,7 @@ function readQuickLetter(value: unknown): QuickLetterSummary | undefined {
   return {
     status, hasLetter: false,
     stage: stage === 'reading' || stage === 'merging' || stage === 'writing' || stage === 'rendering' ? stage : undefined,
+    progress: storedProgress(value.progress),
     error: typeof error === 'string' ? error : undefined,
   }
 }
@@ -214,12 +229,17 @@ interface Backend {
 
 type AutomaticKeys = (source: ReadSource, signal: AbortSignal) => Promise<AutomaticReadingResult>
 
+interface QuickCapability {
+  available: boolean
+  reason?: string
+}
+
 interface ServiceOptions {
   dataDir: string
   startSupported?: boolean
   detectAccounts?: (sources: StoredSource[]) => Promise<DesktopAccounts>
   conversation?: LetterConversation
-  quickWriter?: { available(): boolean; write(input: LetterInput): Promise<string> }
+  quickWriter?: { capability(force?: boolean): Promise<QuickCapability>; write(input: LetterInput): Promise<string> }
   backend?: Backend
   discover?: () => Promise<StoredSource[]>
   automaticKeys?: AutomaticKeys
@@ -239,6 +259,8 @@ export class LetterService {
   #desktop?: DesktopAccounts
   #conversation: ServiceOptions['conversation']
   #quickWriter: ServiceOptions['quickWriter']
+  #quickCapability: QuickCapability = { available: false }
+  #capabilitySequence = 0
   #hasFont = false
   #backend: Backend
   #discover: NonNullable<ServiceOptions['discover']>
@@ -370,8 +392,18 @@ export class LetterService {
     return task
   }
 
+  async #canUseQuick(force = false): Promise<boolean> {
+    const sequence = ++this.#capabilitySequence
+    const status = this.#verified && this.#quickWriter
+      ? await this.#quickWriter.capability(force).catch(() => ({ available: false }))
+      : { available: false }
+    if (sequence === this.#capabilitySequence) this.#quickCapability = status
+    return status.available
+  }
+
   state(): LetterState {
     const verified = this.#verified
+    const quickAvailable = !!verified && this.#quickCapability.available
     const sorted = [...this.#tasks.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     const tasks = sorted.filter(task => task.sourceId === verified?.id)
       .map(({ id, title, mode, archiveId, groupCount, status, stage, progress, error, hasMaterials, hasLetter, createdAt, handoff, quick }): TaskSummary =>
@@ -390,7 +422,8 @@ export class LetterService {
       })) : [],
       selectedId: this.#selected, verified, validating: this.#validating, prepareNotice: this.#prepareNotice,
       rank: this.#rank, tasks, savedLetters, hasFont: this.#hasFont,
-      quickAvailable: this.#quickWriter?.available() ?? false,
+      quickAvailable,
+      quickUnavailableReason: verified && !quickAvailable ? this.#quickCapability.reason || NO_QUICK : undefined,
       handoffAvailable: this.#conversation?.available?.() ?? !!this.#conversation,
     }
   }
@@ -407,6 +440,7 @@ export class LetterService {
   }
 
   async refreshState(): Promise<LetterState> {
+    await this.#canUseQuick()
     const tasks = [...this.#tasks.values()].filter(task => task.handoff?.accepted)
     await Promise.all(tasks.map(async task => { task.hasLetter = !!await this.#letterPath(task, 'free') }))
     return this.state()
@@ -441,7 +475,7 @@ export class LetterService {
           task.quick = { status: 'completed', hasLetter: true }
           repaired = true
         } else if (!quick.hasLetter && (quick.status === 'writing' || quick.status === 'completed')) {
-          task.quick = { status: 'failed', stage: quick.stage, hasLetter: false,
+          task.quick = { status: 'failed', stage: quick.stage, progress: quick.progress, hasLetter: false,
             error: quick.status === 'writing' ? '上次写信未完成，可以继续生成' : '找不到快速版来信，可以重新生成' }
           repaired = true
         }
@@ -717,7 +751,9 @@ export class LetterService {
 
   async #queueLetter(details: Pick<Task, 'mode' | 'title' | 'sourceId' | 'archiveId' | 'groupCount'>,
     prepare: (directory: string, options: WorkOptions<ExportProgress>) => Promise<unknown>) {
-    const task: Task = { ...details, id: randomUUID(),
+    // An omitted mode is an explicit request to collect materials only.
+    const mode = details.mode === 'quick' && !await this.#canUseQuick(true) ? 'free' : details.mode
+    const task: Task = { ...details, mode, id: randomUUID(),
       status: 'exporting', stage: 'planning', createdAt: new Date().toISOString(), hasMaterials: false, hasLetter: false }
     const directory = this.#folder(task.id)
     await mkdir(directory, { mode: 0o700 })
@@ -770,8 +806,8 @@ export class LetterService {
     return this.#hasFont && await fileExists(path) ? readFile(path, 'utf8') : fallbackLetterFont
   }
 
-  #pendingQuick(): QuickLetterSummary {
-    return { status: 'writing', stage: 'reading', hasLetter: false }
+  #pendingQuick(previous?: QuickLetterSummary): QuickLetterSummary {
+    return { status: 'writing', stage: previous?.stage ?? 'reading', progress: previous?.progress, hasLetter: false }
   }
 
   async #writeQuick(id: unknown): Promise<void> {
@@ -780,31 +816,57 @@ export class LetterService {
     if (task.quick?.hasLetter && await this.#letterPath(task, 'quick')) return
     this.#idle()
     if (!task.hasMaterials) fail(409, '请先完成材料收集')
-    if (!this.#quickWriter?.available()) fail(503, '当前 DSH 无法使用快速模式，请检查 DSH 模型配置')
-    await this.#transition(task, { quick: this.#pendingQuick() })
-    this.#launch('quick', task.id, signal => this.#runQuick(task, signal),
-      (error, cancelled) => this.#quickFailed(task, error, cancelled))
+    const quick = task.quick?.stage === 'rendering' || await this.#canUseQuick(true)
+    if (!quick && task.handoff?.accepted) {
+      await this.#transition(task, { mode: 'free' })
+      return
+    }
+    await this.#transition(task, quick ? { quick: this.#pendingQuick(task.quick) }
+      : { mode: 'free', status: 'writing', error: undefined })
+    this.#launch('quick', task.id, signal => quick ? this.#runQuick(task, signal) : this.#submitHandoff(task, signal),
+      (error, cancelled) => task.quick?.status === 'writing' ? this.#quickFailed(task, error, cancelled)
+        : this.#failed(task, error, cancelled, '没能把材料交给 DSH。材料已保存，可以再试一次。'))
   }
 
   async #runQuick(task: Task, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted()
     const pending = task.quick
     if (pending?.status !== 'writing') fail(409, '请先启动快速模式')
-    const writer = this.#quickWriter
-    if (!writer?.available()) fail(503, '当前 DSH 无法使用快速模式，请检查 DSH 模型配置')
     const directory = await this.#materialDirectory(task)
     const output = join(directory, QUICK)
-    const recipient = this.#verified?.label
     await mkdir(output, { recursive: true, mode: 0o700 })
     if (!(await lstat(output)).isDirectory()) fail(409, '快速版目录不可写')
     signal.throwIfAborted()
-    const markdown = await writer.write({ directory, notesDirectory: join(output, '阅读笔记'), recipient,
-      dateRange: task.title, signal, onProgress: ({ stage, checked, total }) => {
-        if (!signal.aborted) { pending.stage = stage; pending.progress = { checked, total } }
-      } })
+    const draft = join(output, QUICK_DRAFT)
+    let markdown: string
+    if (pending.stage === 'rendering') {
+      const stat = await lstat(draft).catch(() => undefined)
+      if (!stat?.isFile() || stat.nlink !== 1 || !stat.size) {
+        pending.stage = 'writing'
+        fail(409, '未找到完整的来信草稿，可以从保存的笔记重新生成。')
+      }
+      markdown = await readFile(draft, { encoding: 'utf8', signal })
+    } else {
+      try {
+        markdown = await this.#writeDraft(task, pending, directory, output, signal)
+      } catch (error) {
+        signal.throwIfAborted()
+        // The route can change while materials are being collected. Only a
+        // failed capability check before generation permits an automatic switch.
+        if (!(error instanceof QuickUnavailableError)) throw error
+        this.#quickCapability = { available: false, reason: NO_QUICK }
+        const submitted = task.handoff?.accepted
+        await this.#transition(task, { mode: 'free', status: submitted ? 'submitted' : 'writing',
+          quick: undefined, error: undefined })
+        if (!submitted) await this.#submitHandoff(task, signal)
+        return
+      }
+      signal.throwIfAborted()
+      if (!markdown.trim()) fail(502, '模型没有返回来信正文，请重试。')
+      await save(draft, markdown)
+      await this.#transition(task, { quick: { status: 'writing', stage: 'rendering', hasLetter: false } })
+    }
     signal.throwIfAborted()
-    pending.stage = 'rendering'
-    pending.progress = undefined
     const fontCss = await this.#font()
     const html = renderLetter(markdown, { fontCss, dateRange: task.title })
     signal.throwIfAborted()
@@ -812,9 +874,36 @@ export class LetterService {
     await this.#transition(task, { quick: { status: 'completed', hasLetter: true } })
   }
 
+  async #writeDraft(task: Task, pending: QuickLetterSummary, directory: string, output: string, signal: AbortSignal) {
+    if (!this.#quickWriter) throw new QuickUnavailableError(NO_QUICK)
+    let nextSave = 0
+    let saving: Promise<void> | undefined
+    try {
+      return await this.#quickWriter.write({ directory, notesDirectory: join(output, '阅读笔记'),
+        recipient: this.#verified?.label, dateRange: task.title, signal,
+        onProgress: ({ stage, ...progress }) => {
+          if (signal.aborted || task.quick !== pending) return
+          pending.stage = stage
+          pending.progress = progress
+          // Throttle disk writes independently of live progress. Never allow an
+          // older checkpoint to land after the final success or failure record.
+          if (!saving && Date.now() >= nextSave) {
+            nextSave = Date.now() + 1000
+            saving = this.#saveTask(task)
+              .catch(error => console.warn('写信进度暂时无法保存', errorCode(error) ?? 'UNKNOWN'))
+              .finally(() => { saving = undefined })
+          }
+        },
+      })
+    } finally {
+      await saving
+    }
+  }
+
   async #quickFailed(task: Task, error: unknown, cancelled: boolean) {
     await this.#transition(task, { quick: {
       status: cancelled ? 'cancelled' : 'failed', stage: task.quick?.stage, hasLetter: false,
+      progress: storedProgress(task.quick?.progress),
       error: cancelled ? undefined : message(error, '快速模式未完成，可以重试'),
     } })
   }
@@ -829,7 +918,7 @@ export class LetterService {
   async #submitHandoff(task: Task, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted()
     const conversation = this.#conversation
-    if (!conversation) fail(503, '当前 DSH 无法创建写信对话')
+    if (!conversation || conversation.available?.() === false) fail(503, '当前 DSH 无法创建写信对话，材料已保留。')
     const directory = await this.#materialDirectory(task)
     let handoff = task.handoff
     const promptPath = join(directory, LETTER_PROMPT)
@@ -913,7 +1002,9 @@ export class LetterService {
           await this.#detect()
         } else if (action === 'prepare' || action === 'verify') {
           await this.#confirmActive(input.id)
-          return this.#prepare(input)
+          const prepared = await this.#prepare(input)
+          if (!prepared.verified) return prepared
+          await this.#canUseQuick()
         } else if (action === 'logout') {
           this.#logout(input)
         } else if (action === 'rank' || action === 'export') {

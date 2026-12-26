@@ -5,6 +5,8 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { dateBounds, LetterService } from '../dist/service.js'
+import { QuickUnavailableError } from '../dist/model.js'
+import { quickLetterWriter } from '../dist/host.js'
 
 test('Beijing end date includes the whole day and rejects invalid calendar dates', () => {
   const result = dateBounds('2024-02-29', '2024-02-29')
@@ -132,7 +134,7 @@ test('the quick workflow and the DSH conversation reuse TXT and keep separate le
   }
   let quickAttempts = 0
   const quickWriter = {
-    available: () => true,
+    capability: async () => ({ available: true }),
     async write({ directory: taskDirectory, recipient, dateRange, notesDirectory, onProgress }) {
       assert.equal(recipient, 'first')
       assert.equal(dateRange, '2026-01-01 至 2026-12-31')
@@ -168,6 +170,7 @@ test('the quick workflow and the DSH conversation reuse TXT and keep separate le
   assert.equal(startedQuick.tasks[0].quick.status, 'writing')
   const quickFailure = await waitFor(() => service.state().tasks[0].quick, 'failed')
   assert.equal(quickFailure.stage, 'writing')
+  assert.deepEqual(quickFailure.progress, { checked: 0, total: 1 })
   assert.match(quickFailure.error, /未返回正文/u)
   assert.equal(calls.length, 0)
   await service.change('quick', {}, task.id)
@@ -238,7 +241,7 @@ test('the quick workflow and the DSH conversation reuse TXT and keep separate le
     }
     quickWriter.write = async ({ onProgress, signal }) => {
       if (++writes === 1) {
-        onProgress({ stage: 'merging', checked: 1, total: 3 })
+        onProgress({ stage: 'merging', checked: 1, total: 3, round: 2, active: 2 })
         await delay(5000, undefined, { signal })
       }
       return '一封新的来信'
@@ -265,10 +268,13 @@ test('the quick workflow and the DSH conversation reuse TXT and keep separate le
     assert.equal(queued.status, 'exporting')
     assert.equal(queued.mode, 'quick')
     await waitFor(() => ({ status: get(queued.id)?.quick?.stage }), 'merging')
-    assert.deepEqual(get(queued.id).quick.progress, { checked: 1, total: 3 })
+    assert.deepEqual(get(queued.id).quick.progress, { checked: 1, total: 3, round: 2, active: 2 })
     await assert.rejects(service.change('delete', { confirm: true }, queued.id), { status: 409 })
     await service.change('cancel', {}, queued.id)
     await waitFor(() => get(queued.id).quick, 'cancelled')
+    assert.deepEqual(get(queued.id).quick.progress, { checked: 1, total: 3, round: 2, active: 0 })
+    const snapshot = JSON.parse(await readFile(join(dataDir, 'tasks', queued.id, 'task.json'), 'utf8'))
+    assert.deepEqual(snapshot.quick.progress, get(queued.id).quick.progress)
     assert.ok(get(queued.id).hasMaterials)
     await service.change('quick', {}, queued.id)
     await waitFor(() => get(queued.id).quick, 'completed')
@@ -338,4 +344,128 @@ test('the quick workflow and the DSH conversation reuse TXT and keep separate le
     assert.ok(!get(free.id))
   })
   await service.change('stop')
+})
+
+test('the quick capability is cached per route for polling, and always rechecked on submit', async () => {
+  const route = { provider: 'fixture', model: 'one' }
+  let lookups = 0
+  const services = {
+    llm: {
+      stream() { assert.fail('a capability check must not generate text') },
+      async resolveModelInfo(provider, model) {
+        lookups++
+        return { provider, id: model, defaultMaxTokens: model === 'one' ? 256000 : undefined }
+      },
+    },
+    agentDefaultModel: { currentSelection: () => route },
+  }
+  const writer = quickLetterWriter({ get: name => services[name] })
+  const results = await Promise.all([writer.capability(), writer.capability()])
+  assert.ok(results.every(result => result.available))
+  assert.equal(lookups, 1)
+  route.model = 'unknown'
+  assert.equal((await writer.capability()).available, false)
+  assert.equal(lookups, 2)
+  await writer.capability(true)
+  assert.equal(lookups, 3)
+})
+
+test('missing caps route writing requests to a single conversation, while collection stays local', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'letter-workflow-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const counters = { writes: 0, conversations: 0, sends: 0 }
+  let cap = true
+  let handoff = true
+  const options = {
+    dataDir, discover: async () => [], automaticKeys: async () => ({ state: 'none' }),
+    backend: {
+      verifySource: async () => ({ label: '合成资料' }),
+      rankGroups: async () => [{ id: 'example', kind: 'private', name: '合成资料', count: 1 }],
+      async exportGroups(_source, _bounds, _groups, target) {
+        await mkdir(target)
+        await writeFile(join(target, '导出索引.txt'), '样本.txt · 范围内本人 1 条 · 导出 1 条')
+        await writeFile(join(target, '样本.txt'), '今天见到一朵花。')
+      },
+    },
+    conversation: {
+      available: () => handoff,
+      async create() { return 'session-test-' + (++counters.conversations) },
+      async send() { counters.sends++ },
+    },
+    quickWriter: {
+      async capability() { return { available: cap, reason: cap ? undefined : '没有模型额度' } },
+      async write() { counters.writes++; throw new QuickUnavailableError('模型已切换') },
+    },
+  }
+  const service = new LetterService(options)
+  const waitFor = async (look, status) => {
+    for (let i = 0; i < 200; ++i) {
+      const record = look()
+      if (record?.status === status) return record
+      await delay(15)
+    }
+    assert.fail('等待 ' + status + ' 超时')
+  }
+  const byId = id => service.state().tasks.find(task => task.id === id)
+  await service.change('start')
+  const { selectedId } = await service.change('sources', { account: 'fixture', databasePath: dataDir })
+  const active = await service.change('prepare', { id: selectedId, consent: true })
+  assert.equal(active.quickAvailable, true)
+  await service.change('rank', { start: '2026-01-01', end: '2026-01-31' })
+  const rank = await waitFor(() => service.state().rank, 'completed')
+  const input = { rankId: rank.id, groupIds: ['example'] }
+  cap = false
+  const collected = (await service.change('export', input)).tasks[0]
+  await waitFor(() => byId(collected.id), 'ready')
+  assert.deepEqual(counters, { writes: 0, conversations: 0, sends: 0 })
+  const first = await service.change('export', { ...input, mode: 'quick' })
+  assert.equal(first.quickAvailable, false)
+  assert.equal(first.quickUnavailableReason, '没有模型额度')
+  const id = first.tasks[0].id
+  assert.equal(byId(id).mode, 'free')
+  const submitted = await waitFor(() => byId(id), 'submitted')
+  assert.equal(submitted.sessionId, 'session-test-1')
+  assert.equal(submitted.quick, undefined)
+  await service.change('quick', {}, id)
+  assert.deepEqual(counters, { writes: 0, conversations: 1, sends: 1 })
+
+  const copy = (await service.change('resume', { mode: 'quick' }, id)).tasks[0]
+  assert.equal(copy.mode, 'free')
+  assert.equal((await waitFor(() => byId(copy.id), 'submitted')).sessionId, 'session-test-2')
+  handoff = false
+  await service.change('quick', {}, collected.id)
+  const saved = await waitFor(() => byId(collected.id), 'failed')
+  assert.equal(saved.hasMaterials, true)
+  assert.match(saved.error, /DSH/)
+  assert.equal(counters.conversations, 2)
+  handoff = true
+  cap = true
+  await service.change('quick', {}, collected.id)
+  const recovered = await waitFor(() => byId(collected.id), 'submitted')
+  assert.equal(recovered.mode, 'free')
+  assert.equal(recovered.sessionId, 'session-test-3')
+  assert.equal(recovered.quick, undefined)
+  assert.deepEqual(counters, { writes: 1, conversations: 3, sends: 3 })
+
+  // Simulate a local I/O failure after the complete Markdown was persisted.
+  options.quickWriter.write = async ({ directory }) => {
+    counters.writes++
+    await mkdir(join(directory, '快速版', '来信.html'))
+    return '完整的 Markdown 正文'
+  }
+  const retry = (await service.change('resume', { mode: 'quick' }, id)).tasks[0]
+  assert.equal((await waitFor(() => byId(retry.id)?.quick, 'failed')).stage, 'rendering')
+  const output = join(dataDir, 'tasks', retry.id, '快速版')
+  assert.equal(await readFile(join(output, '来信.md'), 'utf8'), '完整的 Markdown 正文')
+  await service.change('stop')
+  await rm(join(output, '来信.html'), { recursive: true })
+  cap = false
+  const restarted = new LetterService(options)
+  await restarted.change('start')
+  await restarted.change('prepare', { id: selectedId, consent: true })
+  await restarted.change('quick', {}, retry.id)
+  await waitFor(() => restarted.state().tasks.find(item => item.id === retry.id)?.quick, 'completed')
+  assert.match(await readFile(join(output, '来信.html'), 'utf8'), /完整的 Markdown 正文/)
+  assert.deepEqual(counters, { writes: 2, conversations: 3, sends: 3 })
+  await restarted.change('stop')
 })

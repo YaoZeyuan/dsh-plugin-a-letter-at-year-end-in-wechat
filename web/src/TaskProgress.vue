@@ -5,7 +5,7 @@ import { count, percentage } from './format.js'
 
 const props = defineProps<{ task: TaskSummary }>()
 const phase = computed(() => {
-  const { quick, status, stage, progress, mode } = props.task
+  const { quick, status, stage, progress } = props.task
   if (status === 'exporting') {
     if (props.task.archiveId && stage === 'planning') {
       return { index: 0, text: '正在打开存档', progress, unit: '份会话材料' }
@@ -18,17 +18,19 @@ const phase = computed(() => {
     if (quick.stage === 'rendering') return { index: 3, text: '正在排版并保存来信' }
     if (quick.stage === 'writing') return { index: 2, text: '正在为你写信' }
     const merging = quick.stage === 'merging'
-    return { index: 1, text: merging ? '正在整理读过的片段' : '正在细读你说过的话',
+    const round = merging && quick.progress?.round ? ` · 第 ${quick.progress.round} 轮` : ''
+    return { index: 1, text: merging ? '正在整理读过的片段' + round : '正在细读你说过的话',
       progress: quick.progress, unit: merging ? '组笔记' : '批材料' }
   }
-  return { index: 1, text: mode === 'free' ? '正在提交到 DSH 对话' : '正在为你写信' }
+  return { index: 1, text: '正在提交到 DSH 对话' }
 })
+const active = computed(() => props.task.quick?.status === 'writing' ? props.task.quick.progress?.active : undefined)
 const steps = computed(() => {
   const start = props.task.archiveId ? '打开存档' : '收集材料'
-  if (props.task.quick?.status === 'writing' || props.task.mode === 'quick') {
+  if (props.task.quick?.status === 'writing' || (props.task.status === 'exporting' && props.task.mode === 'quick')) {
     return [start, '阅读与摘记', '写信', '排版与保存']
   }
-  return props.task.mode === 'free' ? [start, '提交 DSH'] : []
+  return props.task.mode === 'free' || props.task.status === 'writing' ? [start, '提交 DSH'] : []
 })
 const measure = computed(() => {
   const value = phase.value.progress
@@ -68,7 +70,7 @@ const clock = computed(() => [Math.floor(elapsed.value / 60), elapsed.value % 60
     <progress v-if="measure" class="progress" data-task-progress :aria-label="phase.text"
       :max="measure.total" :value="measure.checked"></progress>
     <div class="line timing">
-      <span v-if="measure">{{ measure.label }}</span>
+      <span v-if="measure">{{ measure.label }}<template v-if="active"> · 并行处理中 {{ active }} 项</template></span>
       <span title="从本页显示此步骤起计时">当前耗时 {{ clock }}</span>
     </div>
   </div>
@@ -105,7 +107,7 @@ const clock = computed(() => [Math.floor(elapsed.value / 60), elapsed.value % 60
 .steps .done, .steps [aria-current] { color: var(--accent); }
 .steps .done::before, .steps [aria-current]::before { background: var(--accent); }
 .steps [aria-current]::before { box-shadow: 0 0 0 4px #9846322b; }
-.line { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; font-variant-numeric: tabular-nums; }
+.line { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; font-variant-numeric: tabular-nums; }
 .line [data-task-stage] { font: 400 20px/1.6 var(--heading); }
 .percent { color: var(--accent); }
 .progress { display: block; width: 100%; height: 4px; appearance: none; border: none; margin: 16px 0 0; }

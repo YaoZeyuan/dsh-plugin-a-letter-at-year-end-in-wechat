@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rename } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -85,6 +85,8 @@ const id = submitted.tasks[0].id
 assert.match(await request('/tasks/' + id), /岁末来信/u)
 const ready = await watch(state => state.tasks.find(task => task.id === id), '导出失败')
 assert.equal(ready.hasMaterials, true)
+assert.equal(ready.sessionId, undefined, '只收集材料不得自动开启 DSH 对话')
+assert.equal(ready.quick, undefined, '只收集材料不得自动写信')
 if (process.env.YEAR_END_LETTER_SMOKE_DATA) {
   const taskDirectory = join(process.env.YEAR_END_LETTER_SMOKE_DATA, 'tasks', id)
   const index = await readFile(join(taskDirectory, '聊天记录', '导出索引.txt'), 'utf8')
@@ -95,7 +97,7 @@ if (process.env.YEAR_END_LETTER_SMOKE_DATA) {
 }
 const taskLookup = state => state.tasks.find(task => task.id === id)
 const quickRequest = await request('/api/tasks/' + id + '/quick', {})
-assert.equal(quickRequest.quickAvailable, true, 'DSH 模型服务应可用于快速模式')
+assert.equal(quickRequest.quickAvailable, true, '可读取 DSH 模型的输出上限时应允许使用快速模式')
 assert.equal(taskLookup(quickRequest).quick.status, 'writing')
 assert.equal(taskLookup(quickRequest).sessionId, undefined)
 const quick = await watch(state => taskLookup(state)?.quick, '快速模式失败')
@@ -119,6 +121,7 @@ assert.match(markup, /<!DOCTYPE html>[\s\S]+<h1>岁末来信<\/h1>/u)
 assert.match(markup, /TsangerJinKai02/u, '成品应内嵌字体配置')
 assert.notEqual(quickHtml, markup, '快速模式和自由模式应分别保存')
 assert.equal(await request(quickPath), quickHtml, 'DSH 自由版不得覆盖快速版')
+let fallbackSessionId
 // Only exercise deletion on a new task from this isolated synthetic profile.
 if (process.env.YEAR_END_LETTER_SMOKE_DATA && process.env.YEAR_END_LETTER_SMOKE_COOKIE) {
   const resumed = await request('/api/tasks/' + id + '/resume', { mode: 'quick' })
@@ -135,6 +138,28 @@ if (process.env.YEAR_END_LETTER_SMOKE_DATA && process.env.YEAR_END_LETTER_SMOKE_
   assert.ok(!deleted.tasks.some(item => item.id === copy.id))
   await request('/letters/' + copy.id + '?mode=quick', undefined, { denied: true })
   assert.equal(await request(quickPath), quickHtml)
+
+  // Simulate a stale quick selection after the provider stops exposing its cap.
+  const data = process.env.YEAR_END_LETTER_SMOKE_DATA
+  assert.match(data, /[\\/]dsh-year-end-package-[a-f0-9]{32}[\\/]letter-data$/u)
+  const marker = join(data, '.fixture-omit-output-cap')
+  await writeFile(marker, '', { flag: 'wx' })
+  try {
+    const fallback = await request('/api/tasks/' + id + '/resume', { mode: 'quick' })
+    const entry = fallback.tasks.find(item => item.archiveId === id && item.id !== id)
+    assert.equal(fallback.quickAvailable, false, '仅有上下文窗口不能启用快速模式')
+    assert.ok(fallback.quickUnavailableReason)
+    assert.equal(entry?.mode, 'free')
+    const finished = await watch(state => state.tasks.find(item => item.id === entry.id), '缺少额度时应改用 DSH 对话')
+    assert.ok(finished.hasLetter)
+    assert.equal(finished.quick, undefined)
+    assert.match(finished.sessionId, /^session-[0-9a-f-]{36}$/u)
+    assert.notEqual(finished.sessionId, handedOff.sessionId)
+    fallbackSessionId = finished.sessionId
+    assert.equal(await request(quickPath), quickHtml, '新任务不应改变原存档的来信')
+  } finally {
+    await unlink(marker)
+  }
 }
 const stopped = await request('/api/stop', {})
 assert.equal(stopped.running, false)
@@ -160,5 +185,5 @@ await request('/api/stop', {})
 console.log(JSON.stringify({ fixture: root, groups: rank.groups.filter(item => item.kind === 'group').length,
   conversations: rank.groups.length, selected: groupIds.length, shards: rank.progress.total, taskId: id,
   letter: new URL(base + '/letters/' + id, url).href, sessionId: completed.sessionId, opened: process.argv.includes('--open'),
-  quickLetter: new URL(base + quickPath, url).href, consentRequired: true,
+  quickLetter: new URL(base + quickPath, url).href, consentRequired: true, fallbackSessionId,
   separateLetters: true, letterReadableAfterStop: true, reauthorizationAfterRestart: true }))

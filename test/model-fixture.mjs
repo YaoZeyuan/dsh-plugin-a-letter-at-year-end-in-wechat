@@ -1,8 +1,10 @@
+import { existsSync } from 'node:fs'
 import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 export const name = 'year-end-letter-scripted-model'
+const modelOutputLimit = 256_000
 const browserSmoke = !!process.env.YEAR_END_LETTER_PLAYWRIGHT
 export const inject = browserSmoke ? ['llm', 'sessions', 'workspaceRegistry'] : ['llm', 'sessions']
 
@@ -30,7 +32,18 @@ class LetterFixture extends LlmAdapter {
   }
 
   async resolveModel(provider, model) {
-    return { provider, id: model, name: model, inputModalities: ['text'] }
+    // The host uses resolveModel for both resolveModelInfo and adapter.prepareCall.
+    // Keep the context window visible when the output limit is missing.
+    const missing = existsSync(join(fixtureRoot(), 'letter-data', '.fixture-omit-output-cap'))
+    return {
+      provider, id: model, name: model, inputModalities: ['text'],
+      context: { contextWindow: 1_048_576 },
+      ...(missing ? {} : { defaultMaxTokens: modelOutputLimit }),
+      reasoning: {
+        efforts: [{ id: 'off', name: '关闭' }, { id: 'high', name: '高' }],
+        defaultEffort: 'high',
+      },
+    }
   }
 
   async *stream(options) {
@@ -40,6 +53,12 @@ class LetterFixture extends LlmAdapter {
     let result
     if (stage) {
       if (options.tools?.length || options.sessionId) throw new Error('快速模式应只调用模型文本接口')
+      if (options.maxTokens !== undefined && options.maxTokens !== modelOutputLimit) {
+        throw new Error('快速模式应沿用 DSH 模型的输出上限')
+      }
+      if (Array.from((options.system || '') + text).length > modelOutputLimit * 0.3) {
+        throw new Error('完整输入超出模型输出上限的 30%')
+      }
       if (stage === '写信') {
         result = '## 合成材料来信\n\n这是 **快速模式** 的 Markdown 验收成品。'
       } else {

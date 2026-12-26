@@ -2,11 +2,13 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import type { TaskSummary } from '../../src/contracts.js'
 import { dateTime } from './format.js'
+import WritingModes from './WritingModes.vue'
 
 const props = defineProps<{
   archives: TaskSummary[]
   busy: boolean
   quickAvailable?: boolean
+  quickUnavailableReason?: string
   handoffAvailable: boolean
 }>()
 const emit = defineEmits<{ resume: [id: string, mode: 'quick' | 'free']; folder: [id: string]; remove: [id: string] }>()
@@ -25,15 +27,15 @@ function confirmRemoval() {
   if (props.archives.some(item => item.id === id)) emit('remove', id)
 }
 const chosen = ref<string>()
-const mode = ref<'quick' | 'free'>('quick')
+const mode = ref<'quick' | 'free'>('free')
 const archive = computed(() => props.archives.find(task => task.id === chosen.value))
-const available = computed(() => mode.value === 'quick' ? props.quickAvailable : props.handoffAvailable)
+const available = computed(() => mode.value === 'quick' ? props.quickAvailable === true : props.handoffAvailable)
 const heading = ref<HTMLHeadingElement>()
 const list = ref<HTMLOListElement>()
 
 function selectArchive(task: TaskSummary) {
   if (props.busy) return
-  mode.value = 'quick'
+  mode.value = 'free'
   chosen.value = task.id
 }
 
@@ -91,20 +93,11 @@ function yearTitle(task: TaskSummary) {
       <button type="button" class="text-link minor" :disabled="busy" @click="chosen = undefined">← 返回材料存档</button>
       <h2 ref="heading" tabindex="-1">再写一封吧。</h2>
       <p class="intro">{{ archive.title }}<template v-if="archive.groupCount"> · {{ archive.groupCount }} 个会话</template></p>
-      <fieldset class="modes">
-        <legend>这封信，想怎么写？</legend>
-        <div class="choices">
-          <label>
-            <input v-model="mode" type="radio" name="resumeMode" value="quick" aria-label="快速模式">
-            <span>快速模式<small>我来读、摘记、写信。等写好了，你在这里拆信。</small></span>
-          </label>
-          <label>
-            <input v-model="mode" type="radio" name="resumeMode" value="free" aria-label="自由模式">
-            <span>自由模式<small>另开一段 DSH 对话。你可以补充往事，一起慢慢改。</small></span>
-          </label>
-        </div>
-      </fieldset>
+      <h3>这封信，想怎么写？</h3>
+      <WritingModes v-model="mode" name="resumeMode" :quick-available="quickAvailable"
+        :quick-unavailable-reason="quickUnavailableReason" :handoff-available="handoffAvailable" />
       <p>将复制这份材料，原来的信和对话都会保留。使用远程模型时，相关聊天内容可能会发送给模型提供方。</p>
+      <p v-if="mode === 'quick'">如果写信时读不到模型的输出上限，会改用 DSH 对话。</p>
       <p v-if="!available" role="status">当前 DSH 无法使用这种写法，请检查配置或试试另一种。</p>
       <button type="button" id="resume" class="button" :disabled="busy || !available" @click="emit('resume', archive.id, mode)">从这份存档开始</button>
     </template>
@@ -130,7 +123,7 @@ function yearTitle(task: TaskSummary) {
 h2 { margin: 0; font: normal 32px/1.4 var(--heading); }
 h2:focus { outline: none; }
 button + h2 { margin-top: 20px; }
-h3, legend { margin: 0; padding: 0; font: normal 22px/1.55 var(--heading); color: var(--ink); }
+h3 { margin: 0; padding: 0; font: normal 22px/1.55 var(--heading); color: var(--ink); }
 p { font-size: 14px; line-height: 1.8; color: var(--muted); margin: 10px 0 18px; }
 .intro { color: var(--ink); font: 19px/1.8 var(--heading); margin: 10px 0 25px; }
 .items { margin: 0; padding: 0; list-style: none; border-bottom: 1px solid var(--line); }
@@ -143,15 +136,6 @@ p { font-size: 14px; line-height: 1.8; color: var(--muted); margin: 10px 0 18px;
 .text-link.minor:is(:hover, :focus-visible) { color: var(--accent); }
 .text-link.remove:is(:hover, :focus-visible) { color: var(--danger); }
 .item-actions svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.5; stroke-linejoin: round; }
-.modes { min-width: 0; margin: 0; padding: 0; border: 0; }
-.choices { display: flex; flex-wrap: wrap; gap: 12px; margin: 12px 0 20px; }
-.choices label {
-  flex: 1 1 210px; display: flex; align-items: flex-start; gap: 10px;
-  border: 1px solid var(--line); border-radius: 4px; padding: 14px; cursor: pointer;
-}
-.choices label:has(:checked) { background: var(--tint); border-color: var(--accent); }
-.choices input { flex-shrink: 0; margin: 5px 0 0; accent-color: var(--accent); }
-.choices small { display: block; margin-top: 5px; font-size: 13px; line-height: 1.75; color: var(--muted); }
 .remove-dialog { margin: auto; width: min(460px, calc(100% - 36px)); color: var(--ink); padding: 26px; }
 .remove-dialog::backdrop { background: #0b1521a8; }
 .remove-dialog .item-actions { justify-content: flex-end; }

@@ -21,7 +21,8 @@ const rank = (dates = range) => ({ id: randomUUID(), ...dates, status: 'complete
 const record = (attrs = {}) => ({ id: randomUUID(), createdAt: '2026-12-26T09:16:00Z', groupCount: 8,
   title: '2026-01-01 至 2026-12-26', status: 'ready', hasMaterials: true, hasLetter: false, ...attrs })
 const writing = (stage = 'reading') => ({ status: 'writing', stage, hasLetter: false,
-  progress: stage === 'reading' ? { checked: 15, total: 24 } : stage === 'merging' ? { checked: 2, total: 4 } : undefined })
+  progress: stage === 'reading' ? { checked: 15, total: 24, active: 9 }
+    : stage === 'merging' ? { checked: 2, total: 4, active: 2, round: 1 } : undefined })
 const complete = { status: 'completed', hasLetter: true }
 const free = { mode: 'free', status: 'submitted', sessionId: 'session-preview' }
 
@@ -32,16 +33,19 @@ function scene(name) {
     running: !['boot', 'construction'].includes(name), startSupported: name !== 'construction', accountStatus,
     sources: accountStatus !== 'active' ? [] : accounts.slice(0, name === 'multi' ? 2 : 1),
     verified: arrival ? undefined : accounts[0], validating: false, tasks: [], savedLetters: [],
-    quickAvailable: true, handoffAvailable: true, rank: arrival || name === 'blank' ? undefined : rank(),
+    quickAvailable: name !== 'no-limit', handoffAvailable: true, rank: arrival || name === 'blank' ? undefined : rank(),
+    quickUnavailableReason: name === 'no-limit' ? '当前模型没有提供输出上限，请使用 DSH 对话。' : undefined,
   }
   const example = {
     quick: { mode: 'quick', quick: writing() }, free, done: { mode: 'quick', quick: complete },
+    interrupted: { mode: 'quick', quick: { status: 'failed', stage: 'reading', hasLetter: false,
+      progress: { checked: 18, total: 24 }, error: '有一段没能读完，其他笔记都已保存。' } },
     merging: { mode: 'quick', quick: writing('merging') }, writing: { mode: 'quick', quick: writing('writing') },
     ready: {}, collect: { mode: 'quick', status: 'exporting', hasMaterials: false, stage: 'writing', progress: { checked: 4300, total: 16428 } },
   }
   const detail = Object.hasOwn(example, name)
   if (detail) state.tasks.push(record(example[name]))
-  if (['archive', 'letters', 'tasks'].includes(name)) {
+  if (['archive', 'letters', 'tasks', 'no-limit'].includes(name)) {
     state.tasks.push(record(), record({ title: '2025-01-01 至 2025-12-31', groupCount: 12,
       createdAt: '2026-01-01T02:35:00Z', ...free, ...complete, quick: complete }))
   }

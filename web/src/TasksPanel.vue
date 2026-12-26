@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, reactive, ref, useId } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, useId, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import type { TaskSummary } from '../../src/contracts.js'
 import { ROOT, taskActive, type TaskAction } from './api.js'
@@ -15,6 +15,7 @@ const props = defineProps<{
   submitting: boolean
   handoffAvailable?: boolean
   quickAvailable?: boolean
+  quickUnavailableReason?: string
   taskId?: string
   history?: boolean
   recipient?: string
@@ -32,7 +33,7 @@ const heading = useId()
 type WritingMode = 'quick' | 'free'
 type LetterVersion = { id: string; mode: WritingMode }
 const chosenModes = reactive<Record<string, WritingMode | undefined>>({})
-const modes: WritingMode[] = ['quick', 'free']
+const modes: WritingMode[] = ['free', 'quick']
 const previewDialog = ref<HTMLDialogElement>()
 const preview = ref<LetterVersion>()
 
@@ -41,19 +42,42 @@ const labels: Record<TaskSummary['status'], string> = {
   submitted: '已交给 DSH', completed: '信已写好', failed: '这次没能完成', cancelled: '已取消',
 }
 
+function canRender(task: TaskSummary) {
+  return task.quick?.stage === 'rendering' && !task.quick.hasLetter
+}
+
+function quickEnabled(task: TaskSummary) {
+  return props.quickAvailable === true || task.quick?.hasLetter || canRender(task)
+}
+
+// Follow the real handoff even when a previously selected quick job switched
+// to DSH after its model information changed.
+watch(() => props.tasks, (tasks, previous) => {
+  for (const task of tasks) {
+    if (chosenModes[task.id] !== 'quick') continue
+    const before = previous.find(item => item.id === task.id)
+    if (task.status === 'writing' || (task.sessionId && !before?.sessionId)) {
+      chosenModes[task.id] = 'free'
+    }
+  }
+})
+
 function mode(task: TaskSummary): WritingMode {
   if (task.quick?.status === 'writing') return 'quick'
   const chosen = chosenModes[task.id]
-  if (chosen) return chosen
+  if (chosen && (chosen === 'free' || quickEnabled(task))) return chosen
   if (task.hasLetter) return 'free'
   if (task.quick?.hasLetter) return 'quick'
-  if (task.sessionId) return 'free'
-  return task.quick ? 'quick' : task.mode ?? 'quick'
+  if (task.sessionId || task.mode === 'free') return 'free'
+  return quickEnabled(task) && (task.quick || task.mode === 'quick') ? 'quick' : 'free'
 }
 
 function displayStatus(task: TaskSummary): TaskSummary['status'] {
   if (taskActive(task)) return task.status === 'exporting' ? 'exporting' : 'writing'
-  if (!detail.value) return task.hasLetter || task.quick?.hasLetter ? 'completed' : task.quick?.status ?? task.status
+  if (!detail.value) {
+    if (task.hasLetter || task.quick?.hasLetter) return 'completed'
+    return task.sessionId || task.mode === 'free' ? task.status : task.quick?.status ?? task.status
+  }
   if (mode(task) === 'free' || !task.hasMaterials) return task.status
   return task.quick?.status ?? 'ready'
 }
@@ -61,6 +85,23 @@ function displayStatus(task: TaskSummary): TaskSummary['status'] {
 function canGenerate(task: TaskSummary) {
   return props.verified && task.hasMaterials && !taskActive(task) &&
     (mode(task) === 'quick' ? !task.quick?.hasLetter : !task.sessionId && !task.hasLetter)
+}
+
+function quickInterrupted(task: TaskSummary) {
+  return task.quick?.status === 'failed' || task.quick?.status === 'cancelled'
+}
+
+function quickProgress(task: TaskSummary) {
+  const progress = task.quick?.progress
+  if (!progress?.total) return ''
+  if (task.quick?.stage === 'reading') return `已读完 ${progress.checked} / ${progress.total} 批材料。`
+  if (task.quick?.stage === 'merging') return `已整理 ${progress.checked} / ${progress.total} 组笔记。`
+  return ''
+}
+
+function handoff(task: TaskSummary) {
+  chosenModes[task.id] = 'free'
+  emit('action', task.id, 'handoff')
 }
 
 function versions(task: TaskSummary) {
@@ -101,6 +142,7 @@ function year(task: TaskSummary) {
 function title(task: TaskSummary) {
   if (delivered.value) return props.recipient ? props.recipient + '，你的信到了。' : '你的信到了。'
   if (task.archiveId && task.status === 'exporting') return '正在打开存档'
+  if (detail.value && mode(task) === 'quick' && quickInterrupted(task)) return '等你回来，接着写。'
   return labels[displayStatus(task)]
 }
 
@@ -183,33 +225,47 @@ onMounted(() => {
             <legend>写信模式</legend>
             <label v-for="kind in modes" :key="kind">
               <input type="radio" :name="'writing-mode-' + task.id" :checked="mode(task) === kind"
+                :disabled="kind === 'quick' && !quickEnabled(task)"
                 @change="chosenModes[task.id] = kind">
               {{ kind === 'quick' ? '快速模式' : '自由模式' }}
             </label>
           </fieldset>
+          <p v-if="detail && verified && task.hasMaterials && !compact && !quickEnabled(task)" class="mode-note">
+            {{ quickUnavailableReason || '暂时读不到当前模型的输出上限，快速模式不可用。' }}
+          </p>
           <p v-if="detail && verified && task.error && (!task.hasMaterials || mode(task) === 'free')"
             class="task-error" data-task-error>{{ task.error }}</p>
           <p v-if="detail && verified && mode(task) === 'quick' && task.quick?.error"
             class="task-error" data-task-quick-error>{{ task.quick.error }}</p>
 
           <div v-if="detail && canGenerate(task)" class="invitation">
-            <p class="intro">{{ mode(task) === 'quick' ? '从收好的材料里，写一封给自己的信。'
-              : '另开一段 DSH 对话，一起慢慢改。' }}</p>
-            <p>使用远程模型时，相关聊天内容可能会发送给模型提供方。</p>
-            <template v-if="mode(task) === 'quick'">
-              <button class="button" data-task-write type="button"
-                :disabled="busy || !quickAvailable" @click="emit('action', task.id, 'quick')">
-                {{ task.quick ? '重新生成来信' : '生成来信' }}
-              </button>
-              <p v-if="!quickAvailable" class="notice">
-                {{ quickAvailable === undefined ? '完全退出并重新打开 DSH 后，即可使用快速模式。'
-                  : '当前 DSH 暂无法使用快速模式。你也可以选择自由模式。' }}
-              </p>
+            <template v-if="mode(task) === 'quick' && canRender(task)">
+              <p>这次只需重新排版，已有的草稿会保留。</p>
+              <button class="button" data-task-write type="button" :disabled="busy"
+                @click="emit('action', task.id, 'quick')">重新排版</button>
             </template>
             <template v-else>
-              <button class="button" data-task-write type="button" :disabled="busy || !handoffAvailable"
-                @click="emit('action', task.id, 'handoff')">{{ task.error ? '重新交给 DSH 写信' : '交给 DSH 写信' }}</button>
-              <p v-if="!handoffAvailable" class="notice">完全退出并重新打开 DSH 后，即可把材料交给对话写信。</p>
+              <p v-if="quickInterrupted(task)" class="intro">{{ quickProgress(task) }}材料已留在这台电脑上。</p>
+              <p v-else class="intro">{{ mode(task) === 'quick' ? '从收好的材料里，写一封给自己的信。'
+                : '另开一段 DSH 对话，一起慢慢改。' }}</p>
+              <p v-if="mode(task) === 'quick'">如果写信时读不到模型的输出上限，会改用 DSH 对话。</p>
+              <p v-if="!task.sessionId && (mode(task) === 'free' || quickInterrupted(task))">
+                DSH 对话会{{ task.quick ? '重新' : '' }}读取材料，可能产生额外用量或请求工具授权。
+              </p>
+              <p>使用远程模型时，相关聊天内容可能会发送给模型提供方。</p>
+              <div v-if="mode(task) === 'quick'" class="task-actions">
+                <button class="button" data-task-write type="button"
+                  :disabled="busy || quickAvailable !== true" @click="emit('action', task.id, 'quick')">
+                  {{ task.quick ? '继续写信' : '生成来信' }}
+                </button>
+                <button v-if="quickInterrupted(task) && !task.sessionId && !task.hasLetter && handoffAvailable"
+                  class="text-link" type="button" :disabled="busy" @click="handoff(task)">交给 DSH 对话</button>
+              </div>
+              <template v-else>
+                <button class="button" data-task-write type="button" :disabled="busy || !handoffAvailable"
+                  @click="handoff(task)">{{ task.error ? '重新交给 DSH 写信' : '交给 DSH 写信' }}</button>
+                <p v-if="!handoffAvailable" class="notice">当前无法打开写信对话，请检查 DSH 设置。</p>
+              </template>
             </template>
           </div>
 
@@ -322,6 +378,8 @@ onMounted(() => {
 .writing-modes label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 14px; }
 .writing-modes input { accent-color: var(--accent); margin: 0; }
 .writing-modes label:has(:checked) { color: var(--accent); }
+.writing-modes label:has(:disabled) { cursor: not-allowed; opacity: .65; }
+.mode-note { margin: 0 0 12px; font-size: 13px; line-height: 1.7; color: var(--muted); }
 
 .delivered {
   display: flex;
@@ -345,6 +403,7 @@ onMounted(() => {
   text-shadow: 0 1px 4px #0f111e;
 }
 .delivered .writing-modes label:has(:checked) { text-decoration: underline; text-underline-offset: 4px; }
+.delivered .mode-note { order: 1; color: inherit; width: 100%; }
 .delivered .options { font-size: 14px; }
 .delivered .task > h2 { overflow-wrap: anywhere; }
 .letter-preview {

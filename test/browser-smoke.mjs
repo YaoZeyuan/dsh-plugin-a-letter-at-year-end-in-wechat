@@ -282,6 +282,8 @@ try {
   const taskPath = await framePath()
   assert.match(taskPath, /\/tasks\/[0-9a-f-]{36}$/u, '提交导出后应打开当前任务详情路由')
   await panel.getByText('TXT 已就绪', { exact: true }).waitFor({ timeout: 120_000 })
+  assert.ok(await panel.getByRole('radio', { name: '快速模式', exact: true }).isChecked(), '默认应选择快速模式')
+  await panel.getByRole('radio', { name: '自由模式', exact: true }).check()
 
   const id = taskPath.split('/').at(-1)
   const handoffPath = pageUrl.pathname + 'api/tasks/' + id + '/handoff'

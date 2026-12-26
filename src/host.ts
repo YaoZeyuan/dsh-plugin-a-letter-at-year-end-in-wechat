@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import type { LetterConversation } from './contracts.js'
+import type { LetterConversation, LetterInput } from './contracts.js'
+import { generateLetter, type DshModelContext } from './model.js'
 import { createLetterApplication, PREFIX, sendLetterError } from './nest-letter.js'
 import { fail } from './service.js'
 
@@ -27,11 +28,33 @@ interface SessionController {
   }, signal: AbortSignal): Promise<{ accepted: true }>
 }
 
+interface HostService extends DshModelContext {
+  sessionController: SessionController
+}
+
 interface Context {
   effect(start: () => Promise<() => Promise<void>>): void
-  get?(name: 'sessionController'): SessionController | undefined
+  get?<Name extends keyof HostService>(name: Name): HostService[Name] | undefined
   webServer: {
     register(options: { kind: 'prefix'; path: string; auth: 'required'; handler: Route }): () => void
+  }
+}
+
+function quickLetterWriter(ctx: Context) {
+  const modelContext = (): DshModelContext | undefined => {
+    const llm = ctx.get?.('llm')
+    const agentDefaultModel = ctx.get?.('agentDefaultModel')
+    if (typeof llm?.stream === 'function' && typeof agentDefaultModel?.currentSelection === 'function') {
+      return { llm, agentDefaultModel }
+    }
+  }
+  return {
+    available: () => !!modelContext(),
+    write(input: LetterInput) {
+      const model = modelContext()
+      if (!model) fail(503, '当前 DSH 未提供快速模式需要的模型服务')
+      return generateLetter(model, input)
+    },
   }
 }
 
@@ -114,6 +137,7 @@ export function apply(ctx: Context, config: Configuration = {}): void {
     const app = await createLetterApplication({
       dataDir,
       conversation: letterConversation(ctx),
+      quickWriter: quickLetterWriter(ctx),
       ...(config.scanLocal === false ? { discover: async () => [] } : {}),
       ...(config.automaticKeys === false ? { automaticKeys: async () => ({ state: 'none' as const }) } : {}),
     }, openLocalFile, config.analyticsOrigin ?? 'https://a-letter-at-year-end.yaozeyuan.online')

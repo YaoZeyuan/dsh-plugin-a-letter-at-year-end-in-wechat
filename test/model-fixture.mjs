@@ -36,8 +36,16 @@ class LetterFixture extends LlmAdapter {
   async *stream(options) {
     const text = options.messages.flatMap(message => message.content)
       .filter(block => block.type === 'text').map(block => block.text).join('\n')
+    const stage = /^阶段：(摘记|合并|写信)\r?\n/u.exec(text)?.[1]
     let result
-    if (text.includes('收信人："合成账号"') && text.includes('聊天记录/导出索引.txt')) {
+    if (stage) {
+      if (options.tools?.length || options.sessionId) throw new Error('快速模式应只调用模型文本接口')
+      if (stage === '写信') {
+        result = '## 合成材料来信\n\n这是 **快速模式** 的 Markdown 验收成品。'
+      } else {
+        result = '- 合成群聊中有可核对的本人发言。'
+      }
+    } else if (text.includes('收信人："合成账号"') && text.includes('聊天记录/导出索引.txt')) {
       if (options.purpose === undefined) await this.writeLetter(options.sessionId, text)
       result = '岁末来信已生成。'
     } else if (text.includes('岁末来信侧栏验收用合成对话')) {

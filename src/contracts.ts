@@ -48,13 +48,16 @@ export interface ExportProgress {
 }
 
 export interface LetterProgress {
-  stage: 'reading' | 'writing'
+  stage: 'reading' | 'writing' | 'rendering'
   checked: number
   total: number
 }
 
 export interface LetterInput {
   directory: string
+  notesDirectory?: string
+  recipient?: string
+  dateRange?: string
   signal?: AbortSignal
   onProgress?: (snapshot: LetterProgress) => void
 }
@@ -74,6 +77,14 @@ export interface RankJob {
   error?: string
 }
 
+export interface QuickLetterSummary {
+  status: 'writing' | 'completed' | 'failed' | 'cancelled'
+  stage?: LetterProgress['stage']
+  progress?: { checked: number; total?: number }
+  error?: string
+  hasLetter: boolean
+}
+
 export interface TaskSummary {
   id: string
   title: string
@@ -84,6 +95,7 @@ export interface TaskSummary {
   hasMaterials: boolean
   hasLetter: boolean
   sessionId?: string
+  quick?: QuickLetterSummary
   createdAt: string
 }
 
@@ -101,6 +113,7 @@ export interface LetterState {
   rank?: RankJob
   tasks: TaskSummary[]
   savedLetters: TaskSummary[]
+  quickAvailable?: boolean
   hasFont?: boolean
   prepareFileRequired?: true
   /** Safe explanation shown when automatic key retrieval needs the manual manifest fallback. */

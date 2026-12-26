@@ -7,7 +7,7 @@ export interface Dates {
   end: string
 }
 
-export type TaskAction = 'handoff' | 'cancel' | 'folder'
+export type TaskAction = 'quick' | 'handoff' | 'cancel' | 'folder'
 export const MAX_REQUEST_BYTES = 1024 * 1024
 
 export type Command =
@@ -92,5 +92,5 @@ export function rankingActive(rank?: RankJob) {
 }
 
 export function taskActive(task: TaskSummary) {
-  return task.status === 'exporting' || task.status === 'writing'
+  return task.status === 'exporting' || task.status === 'writing' || task.quick?.status === 'writing'
 }

@@ -94,7 +94,7 @@ test('a selected data location stays available after restarting without replacin
   assert.deepEqual(restarted.sources.map(source => source.id), [first.selectedId, second.selectedId, selected.selectedId])
 })
 
-test('letter handoff retries the same request and discovers HTML written by DSH', async t => {
+test('the quick workflow and the DSH conversation reuse TXT and keep separate letters', async t => {
   const dataDir = await mkdtemp(join(tmpdir(), 'year-end-letter-service-'))
   t.after(() => rm(dataDir, { recursive: true, force: true }))
   const backend = {
@@ -130,7 +130,20 @@ test('letter handoff retries the same request and discovers HTML written by DSH'
       if (calls.length === 1) throw new Error('DSH 受理后回执丢失')
     },
   }
-  const options = { dataDir, conversation, backend, discover: async () => [], automaticKeys: async () => ({ state: 'none' }) }
+  let quickAttempts = 0
+  const quickWriter = {
+    available: () => true,
+    async write({ directory: taskDirectory, recipient, dateRange, notesDirectory, onProgress }) {
+      assert.equal(recipient, 'first')
+      assert.equal(dateRange, '2026-01-01 至 2026-12-31')
+      assert.equal(notesDirectory, join(taskDirectory, '快速版', '阅读笔记'))
+      assert.equal(await readFile(join(taskDirectory, '聊天记录', '导出索引.txt'), 'utf8'), '调试资料\n')
+      onProgress({ stage: 'writing', checked: 0, total: 1 })
+      if (++quickAttempts === 1) throw new Error('合成模型未返回正文')
+      return '## 年末\n\n愿你记住这段 **合成材料**。\n\n<script>alert("fixture")</script>'
+    },
+  }
+  const options = { dataDir, conversation, quickWriter, backend, discover: async () => [], automaticKeys: async () => ({ state: 'none' }) }
   let service = new LetterService(options)
   async function waitFor(lookup, status) {
     for (let index = 0; index < 100; index++) {
@@ -148,6 +161,21 @@ test('letter handoff retries the same request and discovers HTML written by DSH'
   const rank = await waitFor(() => service.state().rank, 'completed')
   await service.change('export', { rankId: rank.id, groupIds: rank.groups.map(group => group.id) })
   const task = await waitFor(() => service.state().tasks[0], 'ready')
+  const startedQuick = await service.change('quick', {}, task.id)
+  assert.equal(startedQuick.tasks[0].quick.status, 'writing')
+  const quickFailure = await waitFor(() => service.state().tasks[0].quick, 'failed')
+  assert.equal(quickFailure.stage, 'writing')
+  assert.match(quickFailure.error, /未返回正文/u)
+  assert.equal(calls.length, 0)
+  await service.change('quick', {}, task.id)
+  const quick = await waitFor(() => service.state().tasks[0].quick, 'completed')
+  assert.equal(quick.hasLetter, true)
+  const quickHtml = await readFile(await service.artifact(task.id, 'letter', 'quick'), 'utf8')
+  assert.match(quickHtml, /<strong>合成材料<\/strong>/u)
+  assert.doesNotMatch(quickHtml, /<script>/iu)
+  await service.change('quick', {}, task.id)
+  assert.equal(quickAttempts, 2)
+  assert.equal(directory, undefined, 'quick mode must not create a DSH conversation')
   await assert.rejects(service.change('handoff', {}, task.id), /回执丢失/u)
   assert.ok(service.state().tasks[0].hasMaterials)
   assert.equal(service.state().tasks[0].sessionId, undefined)
@@ -180,6 +208,8 @@ test('letter handoff retries the same request and discovers HTML written by DSH'
   assert.equal(cold.state().savedLetters[0]?.id, task.id)
   assert.equal(cold.state().savedLetters[0]?.sessionId, sessionId)
   assert.equal(await readFile(await cold.artifact(task.id, 'letter'), 'utf8'), revision)
+  assert.equal(cold.state().savedLetters[0]?.quick?.hasLetter, true)
+  assert.equal(await readFile(await cold.artifact(task.id, 'letter', 'quick'), 'utf8'), quickHtml)
   await service.change('start')
   const other = await service.change('sources', { account: 'second', databasePath: dataDir })
   await service.change('prepare', { id: other.selectedId, consent: true })

@@ -5,14 +5,16 @@ import { prepareAutomaticReading, type AutomaticReadingResult } from '../reader/
 import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
 import { fallbackLetterFont, importLetterFont, letterFontFile } from './letter-font.js'
+import { renderLetter } from './letter-html.js'
 import { discoverSources, discoverSourcesAt } from './local-sources.js'
 import type {
-  AccountProfile, AnnualBounds, ExportProgress, LetterConversation, LetterState, RankGroup, RankJob, RankProgress, ReadSource, Source,
-  StoredSource, Task, TaskSummary,
+  AccountProfile, AnnualBounds, ExportProgress, LetterConversation, LetterInput, LetterState, QuickLetterSummary, RankGroup,
+  RankJob, RankProgress, ReadSource, Source, StoredSource, Task, TaskSummary,
 } from './contracts.js'
 
 export const MATERIALS = '聊天记录'
 export const LETTER = '来信.html'
+const QUICK = '快速版'
 const LETTER_PROMPT = '写信提示词.md'
 const manifestLimit = 4 * 1024 * 1024
 const preparationTimeout = 120_000
@@ -162,6 +164,17 @@ function isSessionId(value: unknown): value is string {
   return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value)
 }
 
+function readQuickLetter(value: unknown): QuickLetterSummary | undefined {
+  if (!isRecord(value)) return
+  const { status, stage, error } = value
+  if (status !== 'writing' && status !== 'completed' && status !== 'failed' && status !== 'cancelled') return
+  return {
+    status, hasLetter: false,
+    stage: stage === 'reading' || stage === 'writing' || stage === 'rendering' ? stage : undefined,
+    error: typeof error === 'string' ? error : undefined,
+  }
+}
+
 function readTask(value: unknown, id: string): Task | undefined {
   if (!isRecord(value) || value.id !== id || !isId(value.sourceId) || typeof value.createdAt !== 'string') return undefined
   const status = readTaskStatus(value.status)
@@ -173,6 +186,7 @@ function readTask(value: unknown, id: string): Task | undefined {
     error: typeof value.error === 'string' ? value.error : undefined,
     hasMaterials: false,
     hasLetter: false,
+    quick: readQuickLetter(value.quick),
     handoff: isRecord(handoff) && isSessionId(handoff.sessionId) && isId(handoff.requestId) && typeof handoff.accepted === 'boolean'
       ? { sessionId: handoff.sessionId, requestId: handoff.requestId, accepted: handoff.accepted }
       : undefined,
@@ -196,13 +210,14 @@ type AutomaticKeys = (source: ReadSource, signal: AbortSignal) => Promise<Automa
 interface ServiceOptions {
   dataDir: string
   conversation?: LetterConversation
+  quickWriter?: { available(): boolean; write(input: LetterInput): Promise<string> }
   backend?: Backend
   discover?: () => Promise<StoredSource[]>
   automaticKeys?: AutomaticKeys
 }
 
 interface ActiveTask {
-  kind: 'rank' | 'export'
+  kind: 'rank' | 'export' | 'quick'
   id: string
   controller: AbortController
   done: Promise<void>
@@ -211,6 +226,7 @@ interface ActiveTask {
 export class LetterService {
   #root: string
   #conversation: ServiceOptions['conversation']
+  #quickWriter: ServiceOptions['quickWriter']
   #hasFont = false
   #backend: Backend
   #discover: NonNullable<ServiceOptions['discover']>
@@ -231,10 +247,11 @@ export class LetterService {
   #active: ActiveTask | undefined
   #mutations: Promise<unknown> = Promise.resolve()
 
-  constructor({ dataDir, conversation, backend = data, discover = discoverSources, automaticKeys }: ServiceOptions) {
+  constructor({ dataDir, conversation, quickWriter, backend = data, discover = discoverSources, automaticKeys }: ServiceOptions) {
     if (!isAbsolute(dataDir)) throw new Error('岁末来信数据目录须为绝对路径')
     this.#root = dataDir
     this.#conversation = conversation
+    this.#quickWriter = quickWriter
     this.#backend = backend
     this.#discover = discover
     this.#automaticKeys = automaticKeys ?? ((source, signal) => prepareAutomaticReading(source, dataDir, signal))
@@ -312,11 +329,12 @@ export class LetterService {
     const verified = this.#verified
     const sorted = [...this.#tasks.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     const tasks = sorted.filter(task => task.sourceId === verified?.id)
-      .map(({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt, handoff }): TaskSummary =>
-        ({ id, title, status: hasLetter ? 'completed' : status, stage, progress, error, hasMaterials, hasLetter, createdAt,
+      .map(({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt, handoff, quick }): TaskSummary =>
+        ({ id, title, status: hasLetter ? 'completed' : status, stage, progress, error, hasMaterials, hasLetter, createdAt, quick,
           sessionId: handoff?.accepted ? handoff.sessionId : undefined }))
-    const savedLetters = sorted.filter(task => task.hasLetter).map(({ id, title, createdAt, handoff }): TaskSummary =>
-      ({ id, title, status: 'completed', hasLetter: true, hasMaterials: false, createdAt,
+    const savedLetters = sorted.filter(task => task.hasLetter || task.quick?.hasLetter)
+      .map(({ id, title, createdAt, hasLetter, handoff, quick }): TaskSummary =>
+      ({ id, title, status: 'completed', hasLetter, hasMaterials: false, createdAt, quick,
         sessionId: handoff?.accepted ? handoff.sessionId : undefined }))
     return {
       running: this.#running,
@@ -325,18 +343,24 @@ export class LetterService {
       })) : [],
       selectedId: this.#selected, verified, validating: this.#validating, prepareNotice: this.#prepareNotice,
       rank: this.#rank, tasks, savedLetters, hasFont: this.#hasFont,
+      quickAvailable: this.#quickWriter?.available() ?? false,
     }
   }
 
-  async #checkLetter(task: Task): Promise<void> {
+  async #letterPath(task: Task, mode: 'free' | 'quick'): Promise<string | undefined> {
     const directory = this.#folder(task.id)
     const folder = await lstat(directory).catch(() => undefined)
-    task.hasLetter = folder?.isDirectory() === true && await fileExists(join(directory, LETTER))
+    if (!folder?.isDirectory()) return
+    const parent = mode === 'quick' ? join(directory, QUICK) : directory
+    if (mode === 'quick' && !(await lstat(parent).catch(() => undefined))?.isDirectory()) return
+    const file = join(parent, LETTER)
+    const info = await lstat(file).catch(() => undefined)
+    if (info?.isFile() && info.size > 0) return file
   }
 
   async refreshState(): Promise<LetterState> {
     const tasks = [...this.#tasks.values()].filter(task => task.handoff?.accepted)
-    await Promise.all(tasks.map(task => this.#checkLetter(task)))
+    await Promise.all(tasks.map(async task => { task.hasLetter = !!await this.#letterPath(task, 'free') }))
     return this.state()
   }
 
@@ -353,14 +377,28 @@ export class LetterService {
       const task = readTask(saved, entry.name)
       if (!task) continue
       if (repair) task.hasMaterials = await fileExists(join(this.#folder(task.id), MATERIALS, '导出索引.txt'))
-      await this.#checkLetter(task)
+      task.hasLetter = !!await this.#letterPath(task, 'free')
+      let repaired = false
       if (repair && (task.status === 'exporting' || task.status === 'writing')) {
         task.status = 'failed'
         task.error = '服务上次退出时任务尚未完成'
         task.stage = undefined
         task.progress = undefined
-        await this.#saveTask(task)
+        repaired = true
       }
+      if (task.quick) {
+        const quick = task.quick
+        quick.hasLetter = !!await this.#letterPath(task, 'quick')
+        if (quick.hasLetter && quick.status !== 'completed') {
+          task.quick = { status: 'completed', hasLetter: true }
+          repaired = true
+        } else if (!quick.hasLetter && (quick.status === 'writing' || quick.status === 'completed')) {
+          task.quick = { status: 'failed', stage: quick.stage, hasLetter: false,
+            error: quick.status === 'writing' ? '上次写信未完成，可以继续生成' : '找不到快速版来信，可以重新生成' }
+          repaired = true
+        }
+      }
+      if (repair && repaired) await this.#saveTask(task)
       tasks.set(task.id, task)
     }
     this.#tasks = tasks
@@ -606,24 +644,66 @@ export class LetterService {
     })
   }
 
+  async #materialDirectory(task: Task): Promise<string> {
+    if (!task.hasMaterials) fail(409, '请先完成 TXT 导出')
+    const directory = this.#folder(task.id)
+    if (!(await lstat(directory).catch(() => undefined))?.isDirectory() ||
+        !await fileExists(join(directory, MATERIALS, '导出索引.txt'))) fail(409, '找不到本次 TXT 索引，请重新导出')
+    return directory
+  }
+
+  async #font(): Promise<string> {
+    const path = join(this.#root, letterFontFile)
+    return this.#hasFont && await fileExists(path) ? readFile(path, 'utf8') : fallbackLetterFont
+  }
+
+  async #writeQuick(id: unknown): Promise<void> {
+    const task = this.#task(id)
+    if (task.quick?.status === 'writing') return
+    if (task.quick?.hasLetter && await this.#letterPath(task, 'quick')) return
+    this.#idle()
+    const writer = this.#quickWriter
+    if (!writer?.available()) fail(503, '当前 DSH 无法使用快速模式，请检查 DSH 模型配置')
+    const directory = await this.#materialDirectory(task)
+    const output = join(directory, QUICK)
+    const recipient = this.#verified?.label
+    const pending: QuickLetterSummary = { status: 'writing', stage: 'reading', hasLetter: false }
+    await this.#transition(task, { quick: pending })
+    this.#launch('quick', task.id, async signal => {
+      await mkdir(output, { recursive: true, mode: 0o700 })
+      if (!(await lstat(output)).isDirectory()) fail(409, '快速版目录不可写')
+      const markdown = await writer.write({ directory, notesDirectory: join(output, '阅读笔记'), recipient,
+        dateRange: task.title, signal, onProgress: ({ stage, checked, total }) => {
+          if (!signal.aborted) { pending.stage = stage; pending.progress = { checked, total } }
+        } })
+      signal.throwIfAborted()
+      pending.stage = 'rendering'
+      pending.progress = undefined
+      const fontCss = await this.#font()
+      const html = renderLetter(markdown, { fontCss, dateRange: task.title })
+      signal.throwIfAborted()
+      await save(join(output, LETTER), html)
+      await this.#transition(task, { quick: { status: 'completed', hasLetter: true } })
+    }, (error, cancelled) => this.#transition(task, { quick: {
+      status: cancelled ? 'cancelled' : 'failed', stage: pending.stage, hasLetter: false,
+      error: cancelled ? undefined : message(error, '快速模式未完成，可以重试'),
+    } }))
+  }
+
   async #handoff(id: unknown): Promise<void> {
     const task = this.#task(id)
     if (task.handoff?.accepted) return
     this.#idle()
     const conversation = this.#conversation
     if (!conversation) fail(503, '当前 DSH 无法创建写信对话')
-    if (!task.hasMaterials) fail(409, '请先完成 TXT 导出')
-    const directory = this.#folder(task.id)
-    if (!await fileExists(join(directory, MATERIALS, '导出索引.txt'))) fail(409, '找不到本次 TXT 索引，请重新导出')
+    const directory = await this.#materialDirectory(task)
     let handoff = task.handoff
     const promptPath = join(directory, LETTER_PROMPT)
     if (!handoff) {
       const label = this.#verified?.label ?? '本人'
       const instructions = await readFile(new URL('./letter-handoff-prompt.md', import.meta.url), 'utf8')
       const prompt = `收信人：${JSON.stringify(label)}\n资料时间：${JSON.stringify(task.title)}\n\n${instructions.trimEnd()}\n`
-      const fontPath = join(this.#root, letterFontFile)
-      const font = this.#hasFont && await fileExists(fontPath) ? await readFile(fontPath, 'utf8') : fallbackLetterFont
-      await save(join(directory, letterFontFile), font)
+      await save(join(directory, letterFontFile), await this.#font())
       await save(promptPath, prompt)
       const sessionId = await conversation.create(directory)
       if (!isSessionId(sessionId)) fail(502, 'DSH 未返回有效的写信对话')
@@ -645,17 +725,20 @@ export class LetterService {
     this.#hasFont = true
   }
 
-  async artifact(id: unknown, kind: 'letter' | 'folder'): Promise<string> {
+  async artifact(id: unknown, kind: 'letter' | 'folder', mode: 'free' | 'quick' = 'free'): Promise<string> {
     if (!isId(id)) fail(404, '没有找到这封来信')
     const task = kind === 'letter' ? this.#tasks.get(id) : this.#task(id)
     if (!task) fail(404, '没有找到这封来信')
     if (kind === 'letter') {
-      await this.#checkLetter(task)
-      if (!task.hasLetter) fail(409, '请先完成写信')
+      const path = mode === 'quick' && !task.quick ? undefined : await this.#letterPath(task, mode)
+      if (mode === 'free') task.hasLetter = !!path
+      else if (task.quick) task.quick.hasLetter = !!path
+      if (!path) fail(409, '请先完成写信')
+      return path
     }
-    const path = kind === 'letter' ? join(this.#folder(task.id), LETTER) : this.#folder(task.id)
+    const path = this.#folder(task.id)
     const stat = await lstat(path).catch(() => undefined)
-    if (!(kind === 'letter' ? stat?.isFile() : stat?.isDirectory())) fail(404, '找不到这次任务的本机文件')
+    if (!stat?.isDirectory()) fail(404, '找不到这次任务的本机文件')
     return path
   }
 
@@ -671,6 +754,7 @@ export class LetterService {
         else if (action === 'prepare' || action === 'verify') return this.#prepare(input)
         else if (action === 'rank') this.#rankGroups(input)
         else if (action === 'export') await this.#export(input)
+        else if (action === 'quick') await this.#writeQuick(id)
         else if (action === 'handoff') await this.#handoff(id)
         else if (action === 'font') await this.#saveFont(input.text)
         else if (action === 'cancel') {

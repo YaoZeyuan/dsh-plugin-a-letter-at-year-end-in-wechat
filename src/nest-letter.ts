@@ -160,11 +160,12 @@ class LetterPageController {
   }
 
   @Get('letters/:id')
-  async letter(@Param('id') id: string, @Query('download') download: unknown,
+  async letter(@Param('id') id: string, @Query('download') download: unknown, @Query('mode') mode: unknown,
     @Req() request: IncomingMessage, @Res() response: ServerResponse): Promise<void> {
     assertGet(request)
     if (pathname(request) !== PREFIX + '/letters/' + pathId(id)) fail(404, missing)
-    const file = await this.service.artifact(id, 'letter')
+    if (mode !== undefined && mode !== 'free' && mode !== 'quick') fail(404, missing)
+    const file = await this.service.artifact(id, 'letter', mode)
     const bytes = await readFile(file)
     if (download === '1') response.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent('来信.html'))
     response.writeHead(200, { 'Content-Type': html, 'Content-Security-Policy': letterPolicy })
@@ -258,6 +259,12 @@ class LetterTaskController {
   @HttpCode(200)
   handoff(@Param('id') id: string, @PanelInput() input: Input): Promise<LetterState> {
     return this.change('handoff', input, id)
+  }
+
+  @Post('tasks/:id/quick')
+  @HttpCode(200)
+  quick(@Param('id') id: string, @PanelInput() input: Input): Promise<LetterState> {
+    return this.change('quick', input, id)
   }
 
   @Post('tasks/:id/cancel')

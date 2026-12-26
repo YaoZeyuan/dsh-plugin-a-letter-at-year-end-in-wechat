@@ -311,7 +311,7 @@ async function onTaskAction(id: string, action: TaskAction) {
           </div>
           <component :is="Component" :tasks="verified ? state.tasks : state.savedLetters"
             :verified="!!verified" :history="!verified" :busy="busy"
-            :submitting="!!operation" :handoff-available="state.hasFont !== undefined"
+            :submitting="!!operation" :handoff-available="state.hasFont !== undefined" :quick-available="state.quickAvailable"
             @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
         </div>
       </div>
@@ -329,7 +329,7 @@ async function onTaskAction(id: string, action: TaskAction) {
           <p>准备后，岁末来信可以读取 <strong>{{ prepareAccount?.label }}</strong> 的本机微信聊天记录。</p>
           <p>同意后，岁末来信会先验证并复用本机保存的数据库密钥缓存。需要补充时，会在 Windows 上以只读方式扫描正在运行的微信进程内存，只识别并逐库校验数据库密钥，不保留其他内存内容，也不会把密钥发送到网络。通过的密钥保存在本机插件数据目录，供下次自动复用。</p>
           <p>每次启动服务后，读取聊天资料仍需重新授权。使用已有的授权配置时，只将本次会话使用的密钥保留在内存。</p>
-          <p>点击「交给 DSH 写信」后，DSH 会在对话中读取本次导出的聊天记录。使用远程模型时，读取的内容可能会发送至模型提供方。</p>
+          <p>生成来信时，模型会处理本次导出的聊天材料。使用远程模型时，参与生成的内容可能会发送至模型提供方。</p>
         </template>
       </div>
       <input id="prepare-file" ref="manifestInput" type="file" accept=".json,application/json" aria-label="已有授权读取配置 JSON"

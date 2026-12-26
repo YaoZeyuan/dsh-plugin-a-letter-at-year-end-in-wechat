@@ -89,6 +89,17 @@ if (process.env.YEAR_END_LETTER_SMOKE_DATA) {
   assert.match(await readFile(join(taskDirectory, '聊天记录', '导出索引.txt'), 'utf8'), /岁末来信/u)
 }
 const taskLookup = state => state.tasks.find(task => task.id === id)
+const quickRequest = await request('/api/tasks/' + id + '/quick', {})
+assert.equal(quickRequest.quickAvailable, true, 'DSH 模型服务应可用于快速模式')
+assert.equal(taskLookup(quickRequest).quick.status, 'writing')
+assert.equal(taskLookup(quickRequest).sessionId, undefined)
+const quick = await watch(state => taskLookup(state)?.quick, '快速模式失败')
+assert.equal(quick.hasLetter, true)
+const quickPath = '/letters/' + id + '?mode=quick'
+const quickHtml = await request(quickPath)
+assert.match(quickHtml, /<strong>快速模式<\/strong>/u, 'Markdown 应由插件解析成 HTML')
+assert.match(quickHtml, /TsangerJinKai02/u, '应沿用字体配置')
+assert.doesNotMatch(quickHtml, /<script\b/iu)
 const handoffPath = '/api/tasks/' + id + '/handoff'
 const handedOff = taskLookup(await request(handoffPath, {}))
 assert.equal(handedOff.status, 'submitted')
@@ -101,12 +112,15 @@ assert.equal(completed.sessionId, handedOff.sessionId)
 const markup = await request('/letters/' + id)
 assert.match(markup, /<!DOCTYPE html>[\s\S]+<h1>岁末来信<\/h1>/u)
 assert.match(markup, /TsangerJinKai02/u, '成品应内嵌字体配置')
+assert.notEqual(quickHtml, markup, '快速模式和自由模式应分别保存')
+assert.equal(await request(quickPath), quickHtml, 'DSH 自由版不得覆盖快速版')
 const stopped = await request('/api/stop', {})
 assert.equal(stopped.running, false)
 assert.equal(stopped.verified, undefined)
 assert.ok(stopped.savedLetters.some(letter => letter.id === id), '停服后仍可列出已生成来信')
 assert.equal(stopped.savedLetters.find(letter => letter.id === id).sessionId, handedOff.sessionId)
 assert.equal(await request('/letters/' + id), markup, '停服后可直接读取静态来信')
+assert.equal(await request(quickPath + '&download=1'), quickHtml, '停服后仍可下载快速版')
 if (process.env.YEAR_END_LETTER_SMOKE_COOKIE) {
   const withoutOwner = await fetch(new URL(base + '/letters/' + id, url), { signal, redirect: 'manual' })
   assert.ok(withoutOwner.status >= 300 && withoutOwner.status < 500, '已生成来信仍需通过 DSH 本机所有者会话访问')
@@ -123,4 +137,5 @@ await request('/api/stop', {})
 
 console.log(JSON.stringify({ fixture: root, groups: rank.groups.length, shards: rank.progress.total, taskId: id,
   letter: new URL(base + '/letters/' + id, url).href, sessionId: completed.sessionId, opened: process.argv.includes('--open'),
-  consentRequired: true, letterReadableAfterStop: true, reauthorizationAfterRestart: true }))
+  quickLetter: new URL(base + quickPath, url).href, consentRequired: true,
+  separateLetters: true, letterReadableAfterStop: true, reauthorizationAfterRestart: true }))

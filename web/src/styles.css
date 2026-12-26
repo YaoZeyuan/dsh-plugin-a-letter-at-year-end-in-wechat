@@ -159,6 +159,11 @@ h2 { font-size: 1.28rem; font-weight: 650; margin: 0; }
 .task-status[data-status="failed"] { color: var(--danger); background: #faece7; }
 .task-time, .task-stage { color: var(--muted); font-size: 13px; margin: 8px 0; }
 .task-error { color: var(--danger); font-size: 14px; overflow-wrap: anywhere; }
+.writing-modes { min-width: 0; margin: 12px 0; padding: 8px 10px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 14px; }
+.writing-modes legend { padding-inline: 4px; color: var(--muted); }
+.writing-modes label { display: inline-flex; align-items: center; gap: 5px; margin-right: 12px; cursor: pointer; }
+.writing-modes input { accent-color: var(--accent); }
+.writing-modes p { margin: 5px 0 0; color: var(--muted); font-size: 13px; }
 .task-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
 .task-actions .button { min-height: 36px; padding: 6px 10px; }
 .text-link { font-size: 14px; padding: 7px 5px; text-decoration: none; }

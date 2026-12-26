@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { createFixture } from './data-fixture.mjs'
+
+const url = new URL(process.argv[2] || 'http://127.0.0.1:3088')
+assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname), '使用本机 DSH 服务')
+const base = '/wechat-year-end-letter'
+const root = await mkdtemp(join(tmpdir(), 'dsh-year-end-smoke-'))
+const fixture = await createFixture(root)
+const format = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+})
+const start = format.format(fixture.bounds.start)
+const end = format.format(fixture.bounds.end - 1)
+const signal = AbortSignal.timeout(180_000)
+
+async function request(path, body) {
+  const cookie = process.env.YEAR_END_LETTER_SMOKE_COOKIE
+  const headers = cookie ? { Cookie: cookie } : {}
+  const response = await fetch(new URL(base + path, url), body === undefined ? { signal, headers } : {
+    method: 'POST', signal, headers: { ...headers, 'Content-Type': 'application/json', 'X-Year-End-Letter': '1' },
+    body: JSON.stringify(body),
+  })
+  const text = await response.text()
+  assert.ok(response.ok, path + ' ' + response.status + ' ' + text)
+  return response.headers.get('content-type')?.includes('json') ? JSON.parse(text) : text
+}
+
+async function watch(check, label) {
+  for (;;) {
+    const state = await request('/api/state')
+    const result = check(state)
+    if (result && ['failed', 'cancelled'].includes(result.status)) assert.fail(label + ' · ' + result.error)
+    if (result && ['completed', 'ready'].includes(result.status)) return result
+    await delay(250, undefined, { signal })
+  }
+}
+
+assert.match(await request('/'), /岁末来信/u)
+assert.match(await request('/app.js'), /verify/u)
+assert.equal((await request('/api/state')).running, false)
+assert.equal((await request('/api/start', {})).running, true)
+const added = await request('/api/sources', fixture.source)
+assert.equal(added.sources.length, 1)
+assert.equal((await request('/api/verify', { id: added.selectedId })).verified.id, added.selectedId)
+await request('/api/rank', { start, end })
+const rank = await watch(state => state.rank, '统计群聊发言失败')
+assert.ok(rank.groups.length > 0)
+assert.equal(rank.progress.checked, rank.progress.total)
+assert.ok(rank.progress.total >= 2)
+const groupIds = rank.groups.map(group => group.id)
+const submitted = await request('/api/export', { rankId: rank.id, groupIds })
+const id = submitted.tasks[0].id
+const ready = await watch(state => state.tasks.find(task => task.id === id), '导出失败')
+assert.equal(ready.hasMaterials, true)
+if (process.env.YEAR_END_LETTER_SMOKE_DATA) {
+  const taskDirectory = join(process.env.YEAR_END_LETTER_SMOKE_DATA, 'tasks', id)
+  assert.match(await readFile(join(taskDirectory, '聊天记录', '导出索引.txt'), 'utf8'), /岁末来信/u)
+}
+await request('/api/tasks/' + id + '/write', {})
+const completed = await watch(state => state.tasks.find(task => task.id === id), '写信失败')
+assert.equal(completed.hasLetter, true)
+const markup = await request('/letters/' + id)
+assert.match(markup, /<!DOCTYPE html>[\s\S]+<h1>岁末来信<\/h1>/u)
+if (process.argv.includes('--open')) await request('/api/tasks/' + id + '/open', {})
+console.log(JSON.stringify({ fixture: root, groups: rank.groups.length, shards: rank.progress.total, taskId: id,
+  letter: new URL(base + '/letters/' + id, url).href, opened: process.argv.includes('--open') }))

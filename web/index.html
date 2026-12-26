@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <title>岁末来信</title>
+    <link rel="stylesheet" href="./styles.css">
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <a class="back-link" href="/">← 返回 DSH</a>
+        <button id="stop" class="button quiet" type="button" hidden>停止服务</button>
+      </header>
+      <p id="page-error" class="notice error" role="alert" hidden></p>
+      <section id="boot" class="boot" aria-labelledby="boot-heading">
+        <div class="station">
+          <h1 id="boot-heading">岁末来信</h1>
+          <p id="boot-status" role="status">正在检查服务状态</p>
+          <button id="start" class="power" type="button" aria-label="启动岁末来信" title="启动岁末来信" disabled>
+            <span class="power-icon" aria-hidden="true"></span>
+          </button>
+          <p class="power-caption" aria-hidden="true">启动服务</p>
+        </div>
+      </section>
+
+      <div id="workspace" hidden>
+        <header class="page-heading">
+          <div>
+            <h1>岁末来信</h1>
+            <p>选取一年的群聊记录，写一封给自己的信。</p>
+          </div>
+          <span id="ready-account" class="account-tag" hidden></span>
+        </header>
+
+        <div class="layout">
+          <div class="flow">
+            <section class="panel" aria-labelledby="account-heading">
+              <div class="heading-row">
+                <h2 id="account-heading">微信账号</h2>
+                <span id="account-status" class="account-state" role="status"></span>
+              </div>
+              <form id="verify-form" class="inline-form">
+                <label class="field">
+                  <span>本机读取账号</span>
+                  <select id="account" name="account" required></select>
+                </label>
+                <button id="verify" class="button" type="submit">验证读取</button>
+              </form>
+              <details id="source-details" class="source-details">
+                <summary>添加本机资料</summary>
+                <form id="source-form" class="form-stack">
+                  <label class="field">
+                    <span>账号标识</span>
+                    <input name="account" type="text" required autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>微信数据库目录（绝对路径）</span>
+                    <input name="databasePath" type="text" required autocomplete="off" spellcheck="false">
+                  </label>
+                  <label class="field">
+                    <span>已有读取资料的清单路径（可选）</span>
+                    <input name="manifestPath" type="text" autocomplete="off" spellcheck="false">
+                  </label>
+                  <div>
+                    <button id="add-source" class="button quiet" type="submit">添加资料</button>
+                  </div>
+                </form>
+              </details>
+            </section>
+
+            <section id="ranking" class="panel" aria-labelledby="ranking-heading" hidden>
+              <div class="heading-row">
+                <h2 id="ranking-heading">选择群聊</h2>
+              </div>
+              <form id="rank-form" class="inline-form dates">
+                <label class="field">
+                  <span>开始日期</span>
+                  <input id="from" name="start" type="date" required>
+                </label>
+                <label class="field">
+                  <span>结束日期</span>
+                  <input id="through" name="end" type="date" required>
+                </label>
+                <button id="rank" class="button" type="submit">统计本人发言</button>
+              </form>
+              <p id="rank-info" class="notice" role="status" hidden></p>
+              <progress id="rank-progress" class="progress" aria-label="消息分库扫描进度" hidden></progress>
+              <div id="group-controls" class="group-controls" hidden>
+                <div class="selectors">
+                  <label class="field">
+                    <span>按本人发言数选择</span>
+                    <select id="preset">
+                      <option value="coverage">覆盖超过 80%</option>
+                      <option value="10">前 10 个</option>
+                      <option value="30">前 30 个</option>
+                      <option value="50">前 50 个</option>
+                      <option value="100">前 100 个</option>
+                      <option value="all">全部群聊</option>
+                      <option value="manual" disabled>手动选择</option>
+                    </select>
+                  </label>
+                  <form id="custom-form" class="inline-form custom">
+                    <label class="field">
+                      <span>输入群数</span>
+                      <input id="custom-count" type="number" min="1" step="1" placeholder="数量" required>
+                    </label>
+                    <button class="button quiet" type="submit">应用</button>
+                  </form>
+                  <label class="field search">
+                    <span>查找群聊</span>
+                    <input id="search" type="search" autocomplete="off" placeholder="输入群名">
+                  </label>
+                </div>
+                <div class="selection-summary">
+                  <span>当前覆盖率</span>
+                  <strong id="coverage">0%</strong>
+                  <span id="selection-count" role="status"></span>
+                </div>
+                <div id="group-list-frame" class="group-list-frame" tabindex="0" aria-label="群聊排行">
+                  <table class="group-table">
+                    <thead>
+                      <tr><th scope="col">群聊</th><th scope="col">本人发言数</th></tr>
+                    </thead>
+                    <tbody id="group-list"></tbody>
+                  </table>
+                  <p id="no-match" class="empty" hidden>没有匹配的群聊。</p>
+                </div>
+                <div class="panel-actions">
+                  <button id="export" class="button" type="button">导出 TXT</button>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <section class="panel tasks" aria-labelledby="tasks-heading">
+            <div class="heading-row">
+              <h2 id="tasks-heading">写信任务</h2>
+            </div>
+            <p id="no-tasks" class="empty">导出后，可以在这里生成并打开来信。</p>
+            <ol id="task-list" class="task-list"></ol>
+          </section>
+        </div>
+      </div>
+      <template id="task-template">
+        <li class="task">
+          <div class="task-heading">
+            <h3 data-task-title></h3>
+            <span class="task-status" data-task-status></span>
+          </div>
+          <time class="task-time" data-task-time></time>
+          <p class="task-stage" data-task-stage hidden></p>
+          <progress class="progress" data-task-progress aria-label="信函任务进度" hidden></progress>
+          <p class="task-error" data-task-error hidden></p>
+          <div class="task-actions">
+            <button class="button" data-task-write type="button" hidden>生成来信</button>
+            <button class="button quiet" data-task-cancel type="button" hidden>取消任务</button>
+            <button class="button" data-task-open type="button" hidden>打开来信</button>
+            <a class="text-link" data-task-download download="来信.html" hidden>下载 HTML</a>
+            <button class="button quiet" data-task-folder type="button" hidden>打开任务文件夹</button>
+          </div>
+        </li>
+      </template>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,41 @@
+{
+  "name": "dsh-plugin-a-letter-at-year-end-in-wechat",
+  "version": "0.1.0",
+  "description": "在 DSH 中用本机微信群聊写一封岁末来信",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/host.mjs",
+  "exports": {
+    ".": "./src/host.mjs",
+    "./client": "./src/desktop/client.js",
+    "./package.json": "./package.json",
+    "./locale/*.json": "./locale/*.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": ["src", "web", "reader/dist", "locale", "cordis.patch.yml"],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-sidebar"] }
+  },
+  "engines": { "node": ">=24.9.0 <25" },
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "build": "node scripts/build-reader.mjs",
+    "test": "pnpm build && node --test test/*.test.mjs",
+    "test:dsh": "node test/dsh-smoke.mjs",
+    "docs:dev": "vitepress dev doc",
+    "docs:build": "vitepress build doc",
+    "docs:preview": "vitepress preview doc",
+    "prepack": "pnpm build"
+  },
+  "dependencies": {
+    "@xmldom/xmldom": "0.8.15",
+    "better-sqlite3-multiple-ciphers": "13.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "typescript": "7.0.2",
+    "vitepress": "1.6.4"
+  },
+  "publishConfig": { "access": "public" }
+}

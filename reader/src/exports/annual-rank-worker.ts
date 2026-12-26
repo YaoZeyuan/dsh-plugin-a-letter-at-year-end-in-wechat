@@ -1,0 +1,73 @@
+import { closeAllMessageConnections, SqlcipherReader } from '../reader/sqlcipher-reader.js'
+import type { Source } from '../reader/source.js'
+import { ReaderError, record } from '../shared/input.js'
+import type { AnnualSession } from './annual-export-worker.js'
+
+type Candidate = Omit<AnnualSession, 'count'>
+export type AnnualRankPlan = {
+  sessions: Candidate[]
+  memberId: string
+  shards: string[]
+}
+type Range = { startSeconds: number; endSeconds: number; memberId: string }
+export type AnnualRankInput = Source & ({ mode: 'verify' | 'plan' } | {
+  mode: 'rank'; shards: string[]; sessionIds: string[]; range: Range
+})
+export type VerifiedSource = ReturnType<SqlcipherReader['verifyGroupSource']>
+export type AnnualRankMessage = { type: 'plan'; plan: AnnualRankPlan }
+  | { type: 'shard'; shard: string; counts: Map<string, number> }
+  | { type: 'verified'; source: VerifiedSource }
+  | { type: 'error'; message: string; status: number }
+
+function planAnnual(reader: SqlcipherReader): AnnualRankPlan {
+  const memberId = reader.ownerUsername()
+  if (!memberId) throw new ReaderError(409, '当前读取账号无法确认本人身份')
+  const groups = new Map<string, Candidate>()
+  for (const { id, name } of reader.conversations('', 'group', 0, Number.MAX_SAFE_INTEGER).items) {
+    if (id.endsWith('@chatroom') && !id.startsWith('@') && !id.startsWith('fake_')) groups.set(id, { id, name, kind: 'group' })
+  }
+  const sessions = [...groups.values()]
+  return { memberId, sessions, shards: reader.historyCountSources([...groups.keys()]).ordinary }
+}
+
+function send(result: AnnualRankMessage) {
+  return new Promise<void>((resolve, reject) => {
+    if (!process.connected || !process.send) {
+      reject(new Error('年度统计进程连接已关闭'))
+      return
+    }
+    process.send(result, error => { if (error) reject(error); else resolve() })
+  })
+}
+
+async function run(input: AnnualRankInput) {
+  try {
+    const reader = new SqlcipherReader(input.account, input.databasePath, input.manifestPath)
+    if (input.mode === 'verify') await send({ type: 'verified', source: reader.verifyGroupSource() })
+    if (input.mode === 'plan') await send({ type: 'plan', plan: planAnnual(reader) })
+    if (input.mode === 'rank') for (const shard of input.shards) {
+      if (!process.connected) break
+      await send({ type: 'shard', shard, counts: reader.historyCountsInShard(shard, input.sessionIds, input.range) })
+    }
+  } catch (error) {
+    await send({
+      type: 'error',
+      status: error instanceof ReaderError ? error.status : 502,
+      message: error instanceof ReaderError ? error.message : '无法读取本机微信资料，请核对账号和目录',
+    })
+  } finally {
+    try { closeAllMessageConnections() }
+    finally { if (process.connected) process.disconnect() }
+  }
+}
+
+if (process.argv[2] === '--annual-rank' && process.connected && process.send) {
+  process.once('message', input => {
+    if (!record(input) || (input.mode !== 'verify' && input.mode !== 'plan' && input.mode !== 'rank')) {
+      process.exitCode = 1
+      if (process.connected) process.disconnect()
+      return
+    }
+    void run(input as unknown as AnnualRankInput).catch(() => { process.exitCode = 1 })
+  })
+}

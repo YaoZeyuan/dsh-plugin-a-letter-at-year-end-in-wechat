@@ -261,6 +261,7 @@ try {
   assert.equal(prepared.verified?.id, submittedConsent.id)
   await panel.locator('#workspace').waitFor()
   assert.equal(await panel.locator('#ready-account').textContent(), '合成账号')
+  assert.ok(await panel.locator('#logout').isEnabled(), '进入书桌后提供注销并删除密钥的按钮')
   assert.equal(prepared.sources.find(source => source.id === submittedConsent.id)?.avatarUrl, avatarUrl)
   const selection = panel.locator('#ranking')
   assert.ok(await selection.getByRole('radio', { name: '快速模式', exact: true }).isChecked())

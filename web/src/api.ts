@@ -15,6 +15,7 @@ export type Command =
   | { kind: 'start' | 'stop' | 'detect' }
   | { kind: 'discover'; input: { location: string } }
   | { kind: 'prepare'; input: { id: string; consent: true; manifestText?: string } }
+  | { kind: 'logout'; input: { id: string } }
   | { kind: 'rank'; input: Dates }
   | { kind: 'export'; input: { rankId: string; groupIds: string[]; mode?: 'quick' | 'free' } }
   | { kind: 'resume'; id: string; input: { mode: 'quick' | 'free' } }

@@ -221,6 +221,12 @@ class LetterTaskController {
     return this.change('stop', input)
   }
 
+  @Post('logout')
+  @HttpCode(200)
+  logout(@PanelInput() input: Input): Promise<LetterState> {
+    return this.change('logout', input)
+  }
+
   @Post('detect')
   @HttpCode(200)
   detect(@PanelInput() input: Input): Promise<LetterState> {

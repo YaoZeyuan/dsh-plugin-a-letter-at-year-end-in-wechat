@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { createHmac, pbkdf2Sync } from 'node:crypto'
+import { createHash, createHmac, pbkdf2Sync } from 'node:crypto'
 import { once } from 'node:events'
-import { cp, mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -11,8 +11,10 @@ import Database from 'better-sqlite3-multiple-ciphers'
 import { createFixture } from './data-fixture.mjs'
 import { scanWechatProcesses, blobCandidates, matchCandidates } from '../reader/dist/accounts/wechat-key-scan.js'
 import { windowsWechatMemory } from '../reader/dist/accounts/windows-wechat-memory.js'
-import { recoverLocalKeys } from '../reader/dist/accounts/local-key-recovery.js'
-import { collectDatabasePages, requiredDatabasePages, verifiedManifest } from '../reader/dist/accounts/local-key-files.js'
+import { refreshLocalKeys } from '../reader/dist/accounts/local-key-recovery.js'
+import {
+  collectDatabasePages, deleteCachedKeys, keyCacheFile, readCachedManifest, requiredDatabasePages, saveCachedPageKeys,
+} from '../reader/dist/accounts/local-key-files.js'
 import { LetterService } from '../dist/service.js'
 
 const key = Buffer.alloc(32, 13)
@@ -139,13 +141,13 @@ test('official Windows APIs read a synthetic key held by a test child', { skip: 
   await once(child, 'exit')
 })
 
-test('recovered keys stay in the returned memory manifest and never touch a cache or data directory', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'letter-key-memory-'))
+test('verified keys are cached per account directory and reused without scanning memory again', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'letter-key-cache-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const storage = join(root, 'wxid_fixture_1234', 'db_storage')
   await encryptedFile(join(storage, 'contact', 'contact.db'), key)
   const account = { account: 'wxid_fixture_1234', database_path: storage }
-  const before = (await readdir(root, { recursive: true })).sort()
+  const dataDir = join(root, 'plugin-data')
   const pages = collectDatabasePages([account])
   assert.equal(pages.length, 1)
   assert.equal(pages[0].relative, 'contact/contact.db')
@@ -160,35 +162,54 @@ test('recovered keys stay in the returned memory manifest and never touch a cach
       close: () => {},
     }),
   }
-  const first = recoverLocalKeys({ account }, { deadlineMs: 3000, memory })
-  assert.equal(first.summary.state, 'ready')
-  assert.equal(first.summary.checked_databases, 1)
-  assert.equal(first.summary.verified_databases, 1)
-  assert.equal(first.summary.recovered_databases, 1)
-  assert.equal(first.summary.scanned, true)
-  assert.match(first.summary.note, /已取得并验证 1 个数据库的密钥/u)
-  assert.ok(!JSON.stringify(first.summary).includes(key.toString('hex')))
-  assert.ok(first.manifest instanceof Buffer)
-  const manifest = JSON.parse(first.manifest.toString('utf8'))
-  assert.equal(manifest['contact/contact.db'].enc_key, key.toString('hex'))
-  assert.equal(manifest['contact/contact.db'].salt, pages[0].page.subarray(0, 16).toString('hex'))
-  first.manifest.fill(0)
-  assert.deepEqual((await readdir(root, { recursive: true })).sort(), before, 'recovery must not create or change any file')
-  await assert.rejects(readFile(join(root, 'plugin-data', 'keys')), { code: 'ENOENT' })
+  const input = { account, dataDir }
+  const first = refreshLocalKeys(input, {
+    deadlineMs: 3000, memory, activeAccounts: () => new Set([storage]),
+  })
+  assert.equal(first.state, 'ready')
+  assert.equal(first.checked_databases, 1)
+  assert.equal(first.verified_databases, 1)
+  assert.equal(first.recovered_databases, 1)
+  assert.equal(first.scanned, true)
+  assert.match(first.note, /已取得并验证 1 个数据库的密钥/u)
+  assert.ok(!JSON.stringify(first).includes(key.toString('hex')))
+  const cache = keyCacheFile(dataDir, account.account, storage)
+  const identity = createHash('sha256').update(account.account + '\0' + storage.toLowerCase()).digest('hex')
+  assert.equal(cache, join(dataDir, 'keys', identity + '.json'))
+  const stored = JSON.parse(await readFile(cache, 'utf8'))
+  assert.equal(stored['contact/contact.db'].enc_key, key.toString('hex'))
+  assert.equal(stored['contact/contact.db'].salt, pages[0].page.subarray(0, 16).toString('hex'))
 
-  // Without a persisted cache, the next service session must recover again from the running WeChat.
-  const second = recoverLocalKeys({ account }, { deadlineMs: 3000, memory })
+  // A stale cached key is ignored and replaced only after a fresh candidate passes the page HMAC.
+  await writeFile(cache, JSON.stringify({ 'contact/contact.db': '00'.repeat(32) }))
+  const refreshed = refreshLocalKeys(input, {
+    deadlineMs: 3000, memory, activeAccounts: () => new Set([storage]),
+  })
   assert.equal(scans, 2)
-  assert.equal(second.summary.scanned, true)
-  assert.equal(second.summary.recovered_databases, 1)
-  assert.equal(second.summary.state, 'ready')
-  assert.ok(second.manifest instanceof Buffer)
-  second.manifest.fill(0)
-  assert.deepEqual((await readdir(root, { recursive: true })).sort(), before)
-  assert.throws(() => verifiedManifest(pages, new Map([[0, Buffer.alloc(32)]])), /未经数据库页校验/u)
+  assert.equal(refreshed.recovered_databases, 1)
+  assert.equal(refreshed.state, 'ready')
+
+  const reused = refreshLocalKeys(input, {
+    memory: { processes: () => { throw new Error('a complete cache must not scan memory') }, open: () => { throw new Error('unexpected open') } },
+    activeAccounts: () => { throw new Error('a complete cache must not query active files') },
+  })
+  assert.equal(reused.state, 'ready')
+  assert.equal(reused.scanned, false)
+  assert.equal(reused.recovered_databases, 0)
+  assert.equal(scans, 2)
+  assert.match(reused.note, /复用本地密钥缓存/u)
+  const cached = readCachedManifest(dataDir, account.account, storage)
+  try {
+    assert.ok(cached?.toString('utf8').includes(key.toString('hex')))
+  } finally { cached?.fill(0) }
+  assert.throws(() => saveCachedPageKeys(pages, new Map([[0, Buffer.alloc(32)]]), dataDir, account.account, storage),
+    /未经数据库页校验/u)
+  assert.equal(deleteCachedKeys(dataDir, account.account, storage), true)
+  assert.equal(readCachedManifest(dataDir, account.account, storage), undefined)
+  assert.equal(deleteCachedKeys(dataDir, account.account, storage), false)
 })
 
-test('each service session recovers in-memory keys, clears them on stop and never writes a key cache', { timeout: 60_000 }, async t => {
+test('the default prepare path recovers keys once and verifies the account again after restart without a manifest', { timeout: 60_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'letter-auto-service-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const fixtureData = await createFixture(root, { encrypted: true })
@@ -202,30 +223,26 @@ test('each service session recovers in-memory keys, clears them on stop and neve
   const secret = Buffer.from('21'.repeat(32), 'hex')
   const blob = literal(secret, pages.find(page => page.relative === 'contact/contact.db').page.subarray(0, 16))
   const address = 0x10000n
-  let scans = 0
-  const issued = []
-  const automaticKeys = async source => {
-    const recovered = recoverLocalKeys({ account: { account: source.account, database_path: source.databasePath } }, {
-      deadlineMs: 3000,
-      memory: {
-        processes: () => { scans++; return [17] },
-        open: () => ({
-          read: (at, size) => blob.subarray(Number(at - address), Number(at - address) + size),
-          regions: () => [{ address, size: BigInt(blob.length) }],
-          close: () => {},
-        }),
-      },
-    })
-    assert.equal(recovered.summary.state, 'ready')
-    assert.ok(recovered.manifest instanceof Buffer)
-    issued.push(recovered.manifest)
-    return { state: 'ready', manifestBytes: recovered.manifest, note: recovered.summary.note }
-  }
+  const recovered = refreshLocalKeys({ account: owner, dataDir }, {
+    deadlineMs: 3000,
+    activeAccounts: () => new Set([databasePath]),
+    memory: {
+      processes: () => [17],
+      open: () => ({
+        read: (at, size) => blob.subarray(Number(at - address), Number(at - address) + size),
+        regions: () => [{ address, size: BigInt(blob.length) }],
+        close: () => {},
+      }),
+    },
+  })
+  assert.equal(recovered.state, 'ready')
+  assert.equal(recovered.checked_databases, 4)
+  assert.equal(recovered.recovered_databases, 4)
+
   const id = '20000000-0000-0000-0000-000000000001'
   const options = {
     dataDir, generate: async () => '',
     discover: async () => [{ id, account, databasePath, label: account }],
-    automaticKeys,
   }
   const service = new LetterService(options)
   await service.change('start')
@@ -235,18 +252,8 @@ test('each service session recovers in-memory keys, clears them on stop and neve
   assert.equal(prepared.prepareFileRequired, undefined)
   assert.equal(prepared.prepareNotice, undefined)
   assert.equal(JSON.stringify(prepared).includes(secret.toString('hex')), false)
-  assert.equal(scans, 1)
-  assert.equal(issued[0].every(byte => byte === 0), false)
   await service.change('stop')
-  assert.equal(issued[0].every(byte => byte === 0), true, 'the service-owned manifest buffer was cleared on stop')
-  const entries = await readdir(dataDir, { recursive: true, withFileTypes: true })
-  assert.equal(entries.some(entry => entry.name === 'keys'), false, 'no key cache directory may be created')
-  for (const entry of entries.filter(entry => entry.isFile())) {
-    const bytes = await readFile(join(entry.parentPath, entry.name))
-    try {
-      assert.equal(bytes.includes(Buffer.from(secret.toString('hex'))), false, entry.name + ' must not contain key material')
-    } finally { bytes.fill(0) }
-  }
+  assert.ok((await readFile(keyCacheFile(dataDir, account, databasePath), 'utf8')).includes(secret.toString('hex')))
 
   const restarted = new LetterService(options)
   await restarted.change('start')
@@ -255,10 +262,82 @@ test('each service session recovers in-memory keys, clears them on stop and neve
   assert.equal(again.verified?.label, '合成账号')
   assert.equal(again.prepareFileRequired, undefined)
   assert.equal(again.prepareNotice, undefined)
-  assert.equal(scans, 2, 'a new service session must recover keys from memory again')
-  assert.equal(issued.length, 2)
-  assert.equal(issued[1].every(byte => byte === 0), false)
   await restarted.change('stop')
+})
+
+test('logout removes only the current account key cache and clears in-memory credentials', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'letter-logout-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const dataDir = join(root, 'plugin-data')
+  const firstId = '20000000-0000-0000-0000-000000000003'
+  const secondId = '20000000-0000-0000-0000-000000000004'
+  const firstAccount = 'wxid_logout_a'
+  const secondAccount = 'wxid_logout_b'
+  const firstStorage = join(root, firstAccount, 'db_storage')
+  const secondStorage = join(root, secondAccount, 'db_storage')
+  const firstKey = Buffer.alloc(32, 0x31)
+  const secondKey = Buffer.alloc(32, 0x32)
+  for (const [storage, account, secret] of [[firstStorage, firstAccount, firstKey], [secondStorage, secondAccount, secondKey]]) {
+    await encryptedFile(join(storage, 'contact', 'contact.db'), secret)
+    const pages = collectDatabasePages([{ account, database_path: storage }])
+    assert.equal(pages.length, 1)
+    saveCachedPageKeys(pages, new Map([[0, secret]]), dataDir, account, storage)
+  }
+  const sources = [
+    { id: firstId, account: firstAccount, databasePath: firstStorage, label: '账号甲' },
+    { id: secondId, account: secondAccount, databasePath: secondStorage, label: '账号乙' },
+  ]
+  const issued = []
+  let automaticCalls = 0
+  const service = new LetterService({
+    dataDir, discover: async () => sources,
+    backend: { async verifySource(source) { return { label: source.account === firstAccount ? '合成甲' : '合成乙' } } },
+    automaticKeys: async source => {
+      automaticCalls++
+      const cached = readCachedManifest(dataDir, source.account, source.databasePath)
+      if (!cached) return { state: 'incomplete', note: '本机没有可用的密钥缓存' }
+      issued.push(cached)
+      return { state: 'ready', manifestBytes: cached, note: '复用本地密钥缓存。' }
+    },
+  })
+  await service.change('start')
+  const first = await service.change('prepare', { id: firstId, consent: true })
+  assert.equal(first.verified?.id, firstId)
+  assert.equal(first.verified?.label, '合成甲')
+  assert.equal(issued.length, 1)
+  assert.equal(issued[0].every(byte => byte === 0), false)
+  const cachedFirst = await readFile(keyCacheFile(dataDir, firstAccount, firstStorage), 'utf8')
+  assert.ok(cachedFirst.includes(firstKey.toString('hex')))
+  const cachedSecond = readCachedManifest(dataDir, secondAccount, secondStorage)
+  assert.ok(cachedSecond?.toString('utf8').includes(secondKey.toString('hex')))
+  cachedSecond?.fill(0)
+
+  const loggedOut = await service.change('logout', { id: firstId })
+  assert.equal(loggedOut.verified, undefined)
+  assert.equal(loggedOut.prepareNotice, undefined)
+  assert.equal(loggedOut.rank, undefined)
+  assert.equal(issued[0].every(byte => byte === 0), true, 'logout clears the service-owned manifest buffer')
+  assert.equal(readCachedManifest(dataDir, firstAccount, firstStorage), undefined)
+  await assert.rejects(readFile(keyCacheFile(dataDir, firstAccount, firstStorage)), { code: 'ENOENT' })
+  const stillCached = readCachedManifest(dataDir, secondAccount, secondStorage)
+  try {
+    assert.ok(stillCached?.toString('utf8').includes(secondKey.toString('hex')), 'another account cache must survive')
+  } finally { stillCached?.fill(0) }
+  await assert.rejects(service.change('rank', { start: '2026-01-01', end: '2026-12-31' }), { status: 409 })
+  await assert.rejects(service.change('logout', { id: 'not-an-account' }), { status: 422 })
+  await assert.rejects(service.change('logout', { id: '20000000-0000-0000-0000-000000000099' }), { status: 404 })
+
+  const retry = await service.change('prepare', { id: firstId, consent: true })
+  assert.equal(automaticCalls, 2)
+  assert.equal(retry.verified, undefined)
+  assert.equal(retry.prepareFileRequired, true)
+  assert.match(retry.prepareNotice, /本机没有可用的密钥缓存/u)
+  const second = await service.change('prepare', { id: secondId, consent: true })
+  assert.equal(automaticCalls, 3)
+  assert.equal(second.verified?.id, secondId)
+  assert.equal(second.verified?.label, '合成乙')
+  assert.equal(issued.length, 2)
+  await service.change('stop')
   assert.equal(issued[1].every(byte => byte === 0), true)
 })
 

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, normalize } from 'node:path'
 import { prepareAutomaticReading, type AutomaticReadingResult } from '../reader/dist/accounts/automatic-keys.js'
+import { deleteCachedKeys } from '../reader/dist/accounts/local-key-files.js'
 import type { DesktopAccounts } from './desktop-accounts.js'
 import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
@@ -269,8 +270,8 @@ export class LetterService {
     this.#quickWriter = quickWriter
     this.#backend = backend
     this.#discover = discover
-    // Recovered keys stay in memory for this service session and are never written to a cache.
-    this.#automaticKeys = automaticKeys ?? ((source, signal) => prepareAutomaticReading(source, signal))
+    // Verified keys are cached for later service sessions and cleared when the owner logs out.
+    this.#automaticKeys = automaticKeys ?? ((source, signal) => prepareAutomaticReading(source, dataDir, signal))
   }
 
   #folder(id: string): string { return join(this.#root, 'tasks', id) }
@@ -878,6 +879,18 @@ export class LetterService {
     return path
   }
 
+  #logout(input: Record<string, unknown>) {
+    this.#idle()
+    const id = input.id
+    if (typeof id !== 'string' || !isId(id)) fail(422, '请选择要注销的账号')
+    const source = this.#candidates().find(item => item.id === id)
+    if (!source) fail(404, '没有找到这个本机账号')
+    deleteCachedKeys(this.#root, source.account, source.databasePath)
+    if (this.#selected === source.id || this.#verified?.id === source.id || this.#prepared?.id === source.id) {
+      this.#clearPreparation()
+    }
+  }
+
   change(action: string, input: Record<string, unknown> = {}, id?: string): Promise<LetterState> {
     if (action === 'stop') this.#preparing?.abort()
     const run = async () => {
@@ -901,6 +914,8 @@ export class LetterService {
         } else if (action === 'prepare' || action === 'verify') {
           await this.#confirmActive(input.id)
           return this.#prepare(input)
+        } else if (action === 'logout') {
+          this.#logout(input)
         } else if (action === 'rank' || action === 'export') {
           await this.#confirmActive(this.#verified?.id)
           if (action === 'rank') this.#rankGroups(input)

@@ -93,6 +93,13 @@ async function stop() {
   if (await act({ kind: 'stop' })) await router.replace({ name: 'boot' })
 }
 
+async function logout() {
+  const verified = state.value?.verified
+  if (!verified || busy.value) return
+  if (!window.confirm('注销会删除这台电脑为当前账号保存的读取密钥，并退出当前的读取状态。聊天记录、材料和来信不会删除。确定注销吗？')) return
+  await act({ kind: 'logout', input: { id: verified.id } })
+}
+
 function beginPrepare() {
   const dialog = prepareDialog.value
   if (!dialog || dialog.open || accountBusy.value || !chosenAccount.value) return
@@ -243,6 +250,7 @@ async function onTaskAction(id: string, action: TaskAction) {
         </div>
         <span v-if="state?.verified" id="ready-account">{{ state.verified.label }}</span>
         <nav class="desk-actions" aria-label="书桌">
+          <button v-if="state?.verified" id="logout" type="button" :disabled="busy" title="注销并删除本机保存的读取密钥" @click="logout">注销</button>
           <button v-if="state?.verified" type="button" @click="openShelf('materials')">材料存档</button>
           <button v-if="hasHistory || state?.verified" type="button" @click="openShelf('letters')">历史来信</button>
           <button id="stop" title="停止服务" type="button" :disabled="!!operation || picking" @click="stop">结束本次服务</button>
@@ -320,12 +328,12 @@ async function onTaskAction(id: string, action: TaskAction) {
         <template v-if="prepareNeedsFile">
           <p>未能为 <strong>{{ prepareAccount?.label }}</strong> 自动取得可用的读取密钥。请确认电脑微信已登录并保持运行，取消后重新点一次；也可以选择这个账号已有的授权配置文件（JSON）。</p>
           <p v-if="state?.prepareNotice">{{ state.prepareNotice }}</p>
-          <p>无论自动确认还是选择文件，读取凭据都只在本次服务的内存中使用。没有合适的文件，可以先取消，已写好的信依然可以打开。</p>
+          <p>手动选择的读取配置只在本次服务的内存中使用。没有合适的文件，可以先取消，已写好的信依然可以打开。</p>
         </template>
         <template v-else>
           <p>同意后，岁末来信会在这台电脑上验证 <strong>{{ prepareAccount?.label }}</strong> 的读取资料。接下来，由你决定看哪段时间、哪些对话和群聊。</p>
-          <p>插件会先验证已登记的读取配置；需要补充时，会在 Windows 上以只读方式扫描正在运行的微信进程内存，只识别并逐库校验数据库密钥，不保存其他内存内容。</p>
-          <p>取得的密钥和读取凭据只在本次服务的内存中使用，不会写入磁盘，结束服务后释放。收集的聊天文本、阅读笔记和来信会保存在本机。</p>
+          <p>插件会先验证已登记的读取配置和本机保存的密钥缓存；需要补充时，会在 Windows 上以只读方式扫描正在运行的微信进程内存，只识别并逐库校验数据库密钥，不保存或展示其他内存内容。</p>
+          <p>通过逐库校验的密钥会保存在本机插件数据目录，下次准备时自动复用；读取凭据只在本次服务的内存中使用。进入书桌后，可以点顶部的「注销」删除当前账号的密钥缓存。收集的聊天文本、阅读笔记和来信会保存在本机。</p>
           <p>只有选择写信并确认后，材料才会交给模型。使用远程模型时，相关内容可能会发送给模型提供方。</p>
         </template>
       </div>

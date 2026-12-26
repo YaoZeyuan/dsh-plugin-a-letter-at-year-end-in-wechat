@@ -1,26 +1,31 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
-import * as data from './data.mjs'
-import { renderLetter } from './letter-html.mjs'
-import { discoverSources } from './local-sources.mjs'
+import * as data from './data.js'
+import { renderLetter } from './letter-html.js'
+import { discoverSources } from './local-sources.js'
+import type {
+  AnnualBounds, ExportProgress, LetterInput, LetterState, RankGroup, RankJob, RankProgress, Source,
+  StoredSource, Task, TaskSummary,
+} from './contracts.js'
 
 export const MATERIALS = '聊天记录'
 export const LETTER = '来信.html'
-export const isId = value => typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
+export const isId = (value: unknown): value is string =>
+  typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
 
-export function fail(status, message) {
+export function fail(status: number, message: string): never {
   throw Object.assign(new Error(message), { status })
 }
 
-function requiredText(value, length, field) {
+function requiredText(value: unknown, length: number, field: string): string {
   if (typeof value !== 'string' || !value.trim() || value.length > length || /[\x00-\x1F]/u.test(value)) {
     fail(422, '请核对' + field)
   }
   return value.trim()
 }
 
-function sourceValues(input) {
+function sourceValues(input: Record<string, unknown>): Source {
   const account = requiredText(input.account, 256, '账号')
   if (/[\\/]/u.test(account) || account === '.' || account === '..') fail(422, '请填写微信账号标识')
   const databasePath = requiredText(input.databasePath, 4096, '资料目录')
@@ -29,7 +34,7 @@ function sourceValues(input) {
   return { account, databasePath, manifestPath }
 }
 
-function calendarDate(value) {
+function calendarDate(value: unknown): number {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) fail(422, '请输入起止日期')
   const timestamp = Date.parse(value + 'T00:00:00+08:00')
   if (!Number.isFinite(timestamp) || new Date(timestamp + 28800000).toISOString().slice(0, 10) !== value) {
@@ -38,22 +43,30 @@ function calendarDate(value) {
   return timestamp
 }
 
-export function dateBounds(start, end) {
+export function dateBounds(start: unknown, end: unknown): AnnualBounds {
   const from = calendarDate(start)
   const to = calendarDate(end)
   if (from > to) fail(422, '结束日期不得早于开始日期')
   return { start: from, end: to + 86400000 }
 }
 
-async function readJson(path, missing) {
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function errorCode(error: unknown): string | undefined {
+  return isRecord(error) && typeof error.code === 'string' ? error.code : undefined
+}
+
+async function readJson(path: string, missing: unknown): Promise<unknown> {
   try { return JSON.parse(await readFile(path, 'utf8')) }
   catch (error) {
-    if (error.code === 'ENOENT') return missing
+    if (errorCode(error) === 'ENOENT') return missing
     throw error
   }
 }
 
-async function save(path, contents) {
+async function save(path: string, contents: string): Promise<void> {
   const temporary = path + '.partial-' + randomUUID()
   try {
     await writeFile(temporary, contents, { flag: 'wx', mode: 0o600 })
@@ -64,32 +77,97 @@ async function save(path, contents) {
   }
 }
 
-async function fileExists(path) {
+async function fileExists(path: string): Promise<boolean> {
   return (await lstat(path).catch(() => undefined))?.isFile() === true
 }
 
-function message(error, fallback) {
-  if (typeof error?.message !== 'string' || error.code) return fallback
+function message(error: unknown, fallback: string): string {
+  if (!isRecord(error) || typeof error.message !== 'string' || errorCode(error)) return fallback
   return error.message.slice(0, 350) || fallback
 }
 
+function readStoredSource(value: unknown): StoredSource | undefined {
+  if (!isRecord(value) || !isId(value.id) || typeof value.account !== 'string' ||
+      typeof value.databasePath !== 'string' || !isAbsolute(value.databasePath)) return undefined
+  return {
+    id: value.id,
+    account: value.account,
+    databasePath: value.databasePath,
+    manifestPath: typeof value.manifestPath === 'string' ? value.manifestPath : undefined,
+    label: typeof value.label === 'string' ? value.label : value.account,
+  }
+}
+
+function readTaskStatus(value: unknown): TaskSummary['status'] | undefined {
+  switch (value) {
+    case 'exporting':
+    case 'ready':
+    case 'writing':
+    case 'completed':
+    case 'failed':
+    case 'cancelled':
+      return value
+    default:
+      return undefined
+  }
+}
+
+function readTask(value: unknown, id: string): Task | undefined {
+  if (!isRecord(value) || value.id !== id || !isId(value.sourceId) || typeof value.createdAt !== 'string') return undefined
+  const status = readTaskStatus(value.status)
+  if (!status) return undefined
+  return {
+    id, sourceId: value.sourceId, status, createdAt: value.createdAt,
+    title: typeof value.title === 'string' ? value.title : '岁末来信',
+    error: typeof value.error === 'string' ? value.error : undefined,
+    hasMaterials: false,
+    hasLetter: false,
+  }
+}
+
+interface WorkOptions<Progress> {
+  signal: AbortSignal
+  onProgress: (progress: Progress) => void
+}
+
+interface Backend {
+  verifySource(source: Source, options: { signal: AbortSignal }): Promise<{ label: string }>
+  rankGroups(source: Source, bounds: AnnualBounds, options: WorkOptions<RankProgress>): Promise<RankGroup[]>
+  exportGroups(source: Source, bounds: AnnualBounds, groups: RankGroup[], target: string,
+    options: WorkOptions<ExportProgress>): Promise<unknown>
+}
+
+interface ServiceOptions {
+  dataDir: string
+  generate: (input: LetterInput) => Promise<string>
+  backend?: Backend
+  discover?: () => Promise<StoredSource[]>
+}
+
+interface ActiveTask {
+  kind: 'rank' | 'export' | 'write'
+  id: string
+  controller: AbortController
+  done: Promise<void>
+}
+
 export class LetterService {
-  #root
-  #generate
-  #backend
-  #discover
-  #discovered = []
-  #sources = []
-  #tasks = new Map()
-  #selected
-  #verified
-  #rank
+  #root: string
+  #generate: ServiceOptions['generate']
+  #backend: Backend
+  #discover: NonNullable<ServiceOptions['discover']>
+  #discovered: StoredSource[] = []
+  #sources: StoredSource[] = []
+  #tasks = new Map<string, Task>()
+  #selected: string | undefined
+  #verified: LetterState['verified']
+  #rank: RankJob | undefined
   #running = false
   #validating = false
-  #active
-  #mutations = Promise.resolve()
+  #active: ActiveTask | undefined
+  #mutations: Promise<unknown> = Promise.resolve()
 
-  constructor({ dataDir, generate, backend = data, discover = discoverSources }) {
+  constructor({ dataDir, generate, backend = data, discover = discoverSources }: ServiceOptions) {
     if (!isAbsolute(dataDir)) throw new Error('岁末来信数据目录须为绝对路径')
     this.#root = dataDir
     this.#generate = generate
@@ -97,13 +175,13 @@ export class LetterService {
     this.#discover = discover
   }
 
-  #folder(id) { return join(this.#root, 'tasks', id) }
+  #folder(id: string): string { return join(this.#root, 'tasks', id) }
 
-  #saveTask(task) {
+  #saveTask(task: Task): Promise<void> {
     return save(join(this.#folder(task.id), 'task.json'), JSON.stringify(task, null, 2) + '\n')
   }
 
-  async #transition(task, changes) {
+  async #transition(task: Task, changes: Partial<TaskSummary>): Promise<void> {
     const updated = { ...task, ...changes }
     await this.#saveTask(updated)
     Object.assign(task, updated)
@@ -128,7 +206,7 @@ export class LetterService {
     if (this.#active) fail(409, '请等待当前任务完成或取消后再操作')
   }
 
-  #task(id) {
+  #task(id: unknown): Task {
     if (!isId(id)) fail(404, '没有找到这封来信')
     const source = this.#source()
     const task = this.#tasks.get(id)
@@ -136,16 +214,17 @@ export class LetterService {
     return task
   }
 
-  state() {
-    const tasks = this.#verified ? [...this.#tasks.values()]
-      .filter(task => task.sourceId === this.#verified.id)
+  state(): LetterState {
+    const verified = this.#verified
+    const tasks = verified ? [...this.#tasks.values()]
+      .filter(task => task.sourceId === verified.id)
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
       .map(({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt }) =>
         ({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt })) : []
     return {
       running: this.#running,
       sources: this.#running ? this.#accounts().map(({ id, account, label }) => ({ id, account, label })) : [],
-      selectedId: this.#selected, verified: this.#verified, validating: this.#validating, rank: this.#rank, tasks,
+      selectedId: this.#selected, verified, validating: this.#validating, rank: this.#rank, tasks,
     }
   }
 
@@ -154,15 +233,15 @@ export class LetterService {
     await mkdir(join(this.#root, 'tasks'), { recursive: true, mode: 0o700 })
     const sources = await readJson(join(this.#root, 'sources.json'), [])
     if (!Array.isArray(sources)) fail(422, '本机账号配置格式无效')
-    this.#sources = sources.filter(item => isId(item?.id) && typeof item.account === 'string' &&
-      typeof item.databasePath === 'string' && isAbsolute(item.databasePath))
+    this.#sources = sources.map(readStoredSource).filter(source => source !== undefined)
     this.#discovered = await this.#discover()
     this.#tasks.clear()
     const entries = await readdir(join(this.#root, 'tasks'), { withFileTypes: true })
     for (const entry of entries) {
       if (!entry.isDirectory() || !isId(entry.name)) continue
-      const task = await readJson(join(this.#folder(entry.name), 'task.json'), undefined).catch(() => undefined)
-      if (!task || task.id !== entry.name || !isId(task.sourceId) || typeof task.createdAt !== 'string') continue
+      const saved = await readJson(join(this.#folder(entry.name), 'task.json'), undefined).catch(() => undefined)
+      const task = readTask(saved, entry.name)
+      if (!task) continue
       task.hasMaterials = await fileExists(join(this.#folder(task.id), MATERIALS, '导出索引.txt'))
       task.hasLetter = await fileExists(join(this.#folder(task.id), LETTER))
       if (task.status === 'exporting' || task.status === 'writing') {
@@ -187,7 +266,7 @@ export class LetterService {
     this.#selected = this.#rank = this.#verified = undefined
   }
 
-  async #addSource(input) {
+  async #addSource(input: Record<string, unknown>): Promise<void> {
     this.#idle()
     const values = sourceValues(input)
     const previous = this.#sources.find(source => source.account === values.account &&
@@ -204,7 +283,7 @@ export class LetterService {
     this.#verified = this.#rank = undefined
   }
 
-  async #verify(id) {
+  async #verify(id: unknown): Promise<void> {
     if (this.#active?.kind === 'rank') {
       const active = this.#active
       active.controller.abort()
@@ -226,23 +305,27 @@ export class LetterService {
     }
   }
 
-  #launch(kind, id, execute, rejected) {
+  #launch(kind: ActiveTask['kind'], id: string, execute: (signal: AbortSignal) => Promise<void>,
+    rejected: (error: unknown, cancelled: boolean) => void | Promise<void>): void {
     const controller = new AbortController()
-    const active = { kind, id, controller }
+    const active: ActiveTask = {
+      kind, id, controller,
+      done: new Promise<void>(resolve => setImmediate(resolve))
+        .then(() => execute(controller.signal))
+        .catch(error => rejected(error, controller.signal.aborted))
+        .catch(error => console.error('岁末来信任务状态保存失败', errorCode(error) ?? 'UNKNOWN'))
+        .finally(() => { if (this.#active === active) this.#active = undefined }),
+    }
     this.#active = active
-    active.done = new Promise(resolve => setImmediate(resolve))
-      .then(() => execute(controller.signal))
-      .catch(error => rejected(error, controller.signal.aborted))
-      .catch(error => console.error('岁末来信任务状态保存失败', error?.code ?? 'UNKNOWN'))
-      .finally(() => { if (this.#active === active) this.#active = undefined })
   }
 
-  #rankGroups(input) {
+  #rankGroups(input: Record<string, unknown>): void {
     this.#idle()
     const source = this.#source()
-    const { start, end } = input
+    const start = typeof input.start === 'string' ? input.start : ''
+    const end = typeof input.end === 'string' ? input.end : ''
     const bounds = dateBounds(start, end)
-    const rank = { id: randomUUID(), status: 'queued', start, end, progress: { checked: 0, total: 0 }, groups: [] }
+    const rank: RankJob = { id: randomUUID(), status: 'queued', start, end, progress: { checked: 0, total: 0 }, groups: [] }
     this.#rank = rank
     this.#launch('rank', rank.id, async signal => {
       rank.status = 'running'
@@ -259,16 +342,16 @@ export class LetterService {
     })
   }
 
-  async #export(input) {
+  async #export(input: Record<string, unknown>): Promise<void> {
     this.#idle()
     const source = this.#source()
     const rank = this.#rank
     if (!rank || rank.status !== 'completed' || rank.id !== input.rankId) fail(409, '请重新统计当前账号的群聊')
     if (!Array.isArray(input.groupIds) || input.groupIds.length < 1) fail(422, '请至少选择一个群聊')
-    const selected = new Set(input.groupIds)
+    const selected = new Set<unknown>(input.groupIds)
     const groups = rank.groups.filter(group => selected.has(group.id))
     if (groups.length !== selected.size) fail(422, '所选群聊不属于本次统计')
-    const task = { id: randomUUID(), sourceId: source.id, title: rank.start + ' 至 ' + rank.end,
+    const task: Task = { id: randomUUID(), sourceId: source.id, title: rank.start + ' 至 ' + rank.end,
       status: 'exporting', stage: 'planning', createdAt: new Date().toISOString(), hasMaterials: false, hasLetter: false }
     const directory = this.#folder(task.id)
     await mkdir(directory, { mode: 0o700 })
@@ -286,21 +369,21 @@ export class LetterService {
     }, (error, cancelled) => this.#failed(task, error, cancelled, '导出 TXT 失败'))
   }
 
-  async #failed(task, error, cancelled, fallback) {
+  async #failed(task: Task, error: unknown, cancelled: boolean, fallback: string): Promise<void> {
     await this.#transition(task, {
       status: cancelled ? 'cancelled' : 'failed', stage: undefined, progress: undefined,
       error: cancelled ? undefined : message(error, fallback),
     })
   }
 
-  async #write(id) {
+  async #write(id: unknown): Promise<void> {
     this.#idle()
     const task = this.#task(id)
     if (!task.hasMaterials) fail(409, '请先完成 TXT 导出')
-    const directory = this.#folder(id)
+    const directory = this.#folder(task.id)
     if (!await fileExists(join(directory, MATERIALS, '导出索引.txt'))) fail(409, '找不到本次 TXT 索引，请重新导出')
     await this.#transition(task, { status: 'writing', stage: 'reading', error: undefined })
-    this.#launch('write', id, async signal => {
+    this.#launch('write', task.id, async signal => {
       const result = await this.#generate({ directory, signal, onProgress: snapshot => {
         task.stage = snapshot.stage
         task.progress = { checked: snapshot.checked, total: snapshot.total }
@@ -312,17 +395,17 @@ export class LetterService {
     }, (error, cancelled) => this.#failed(task, error, cancelled, '写信失败，可以使用原来的 TXT 重试'))
   }
 
-  async artifact(id, kind) {
+  async artifact(id: unknown, kind: 'letter' | 'folder'): Promise<string> {
     this.#session()
     const task = this.#task(id)
     if (kind === 'letter' && !task.hasLetter) fail(409, '请先完成写信')
-    const path = kind === 'letter' ? join(this.#folder(id), LETTER) : this.#folder(id)
+    const path = kind === 'letter' ? join(this.#folder(task.id), LETTER) : this.#folder(task.id)
     const stat = await lstat(path).catch(() => undefined)
     if (!(kind === 'letter' ? stat?.isFile() : stat?.isDirectory())) fail(404, '找不到这次任务的本机文件')
     return path
   }
 
-  change(action, input = {}, id) {
+  change(action: string, input: Record<string, unknown> = {}, id?: string): Promise<LetterState> {
     const run = async () => {
       if (action === 'start') await this.#start()
       else if (action === 'stop') await this.#stop()
@@ -334,8 +417,9 @@ export class LetterService {
         else if (action === 'export') await this.#export(input)
         else if (action === 'write') await this.#write(id)
         else if (action === 'cancel') {
-          this.#task(id)
-          if (this.#active?.id === id) this.#active.controller.abort()
+          const task = this.#task(id)
+          const active = this.#active
+          if (active?.id === task.id) active.controller.abort()
         } else fail(404, '找不到这个操作')
       }
       return this.state()

@@ -1,0 +1,89 @@
+/** Local data supplied by the account owner. Never part of a page response. */
+export interface Source {
+  account: string
+  databasePath: string
+  manifestPath?: string
+}
+
+export interface AccountSummary {
+  id: string
+  account: string
+  label: string
+}
+
+export interface StoredSource extends Source, AccountSummary {}
+
+/** Milliseconds since the Unix epoch, with an exclusive end. */
+export interface AnnualBounds {
+  start: number
+  end: number
+}
+
+export interface RankGroup {
+  id: string
+  name: string
+  count: number
+}
+
+export interface RankProgress {
+  checked: number
+  total: number
+}
+
+export interface ExportProgress {
+  stage: 'planning' | 'writing'
+  checked: number
+  total?: number
+  session?: string
+  step?: string
+  current?: number
+  currentTotal?: number
+}
+
+export interface LetterProgress {
+  stage: 'reading' | 'writing'
+  checked: number
+  total: number
+}
+
+export interface LetterInput {
+  directory: string
+  signal?: AbortSignal
+  onProgress?: (snapshot: LetterProgress) => void
+}
+
+export interface RankJob {
+  id: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+  start: string
+  end: string
+  progress: RankProgress
+  groups: RankGroup[]
+  error?: string
+}
+
+export interface TaskSummary {
+  id: string
+  title: string
+  status: 'exporting' | 'ready' | 'writing' | 'completed' | 'failed' | 'cancelled'
+  stage?: ExportProgress['stage'] | LetterProgress['stage']
+  progress?: { checked: number; total?: number }
+  error?: string
+  hasMaterials: boolean
+  hasLetter: boolean
+  createdAt: string
+}
+
+export interface Task extends TaskSummary {
+  sourceId: string
+}
+
+export interface LetterState {
+  running: boolean
+  sources: AccountSummary[]
+  selectedId?: string
+  verified?: Pick<AccountSummary, 'id' | 'label'>
+  validating: boolean
+  rank?: RankJob
+  tasks: TaskSummary[]
+}

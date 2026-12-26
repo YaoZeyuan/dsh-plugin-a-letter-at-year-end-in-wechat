@@ -1,18 +1,18 @@
 {
   "name": "dsh-plugin-a-letter-at-year-end-in-wechat",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "在 DSH 中用本机微信群聊写一封岁末来信",
   "license": "MIT",
   "type": "module",
-  "main": "./src/host.mjs",
+  "main": "./dist/host.js",
   "exports": {
-    ".": "./src/host.mjs",
-    "./client": "./src/desktop/client.js",
+    ".": "./dist/host.js",
+    "./client": "./dist/desktop/client.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
-  "files": ["src", "web", "reader/dist", "locale", "cordis.patch.yml"],
+  "files": ["dist", "reader/dist", "locale", "cordis.patch.yml"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": { "platform": "web", "immediately": true, "inject": ["@deepseek-ai/dsh-client-ui-sidebar"] }
@@ -20,7 +20,11 @@
   "engines": { "node": ">=24.9.0 <25" },
   "packageManager": "pnpm@11.25.0",
   "scripts": {
-    "build": "node scripts/build-reader.mjs",
+    "build": "pnpm build:reader && pnpm build:host && pnpm typecheck:web && pnpm build:web",
+    "build:reader": "node scripts/build-reader.mjs",
+    "build:host": "tsc -p tsconfig.json && tsc -p tsconfig.desktop.json && node scripts/copy-runtime-assets.mjs",
+    "build:web": "vite build --config web/vite.config.ts",
+    "typecheck:web": "vue-tsc --noEmit -p web/tsconfig.json",
     "test": "pnpm build && node --test test/*.test.mjs",
     "test:dsh": "node test/dsh-smoke.mjs",
     "docs:dev": "vitepress dev doc",
@@ -29,13 +33,23 @@
     "prepack": "pnpm build"
   },
   "dependencies": {
+    "@nestjs/common": "12.6.3",
+    "@nestjs/core": "12.6.3",
+    "@nestjs/platform-express": "12.6.3",
     "@xmldom/xmldom": "0.8.15",
-    "better-sqlite3-multiple-ciphers": "13.2.0"
+    "better-sqlite3-multiple-ciphers": "13.2.0",
+    "reflect-metadata": "0.2.2",
+    "rxjs": "7.8.2"
   },
   "devDependencies": {
+    "@types/express": "5.0.6",
     "@types/node": "24.19.2",
-    "typescript": "7.0.2",
-    "vitepress": "1.6.4"
+    "@vitejs/plugin-vue": "6.0.10",
+    "typescript": "6.0.3",
+    "vite": "8.3.6",
+    "vitepress": "1.6.4",
+    "vue": "3.5.44",
+    "vue-tsc": "3.3.14"
   },
   "publishConfig": { "access": "public" }
 }

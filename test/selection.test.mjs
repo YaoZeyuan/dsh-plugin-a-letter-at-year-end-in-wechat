@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { chooseByCount, chooseByCoverage, rankGroups, selectionCounts } from '../web/selection.js'
+import { chooseByCount, chooseByCoverage, rankGroups, selectionCounts } from '../web/src/selection.ts'
 
 const groups = [[40, 'a'], [40, 'b'], ...Array.from({ length: 20 }, (_, i) => [1, 'low-' + i]), [0, 'empty']]
   .map(([count, id]) => ({ id, name: id, count }))

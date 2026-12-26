@@ -1,5 +1,5 @@
 import { zstdDecompressSync } from 'node:zlib'
-import { projectStructuredMessage, type Forwarded } from './message-structured.js'
+import { projectStructuredMessage, type Forwarded, type quotedMessageServerId } from './message-structured.js'
 
 const MAX_MESSAGE_BYTES = 1024 * 1024
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
-import { dateBounds, LetterService } from '../src/service.mjs'
+import { dateBounds, LetterService } from '../dist/service.js'
 
 test('Beijing end date includes the whole day and rejects invalid calendar dates', () => {
   const result = dateBounds('2024-02-29', '2024-02-29')

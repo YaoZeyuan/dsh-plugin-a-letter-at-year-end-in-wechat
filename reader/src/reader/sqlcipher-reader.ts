@@ -3,7 +3,7 @@ import { closeSync, openSync, readFileSync, readSync, readdirSync, realpathSync,
 import { basename, dirname, isAbsolute, join, relative as relativePath, resolve, sep, win32 } from 'node:path'
 import DatabaseDriver from 'better-sqlite3-multiple-ciphers'
 import { decodeMessage } from '../messages/message-content.js'
-import { avatarResource, forwardedMedia, quoteSource, type Forwarded, type Quote } from '../messages/message-structured.js'
+import { avatarResource, forwardedMedia, quoteSource, type Forwarded, type Quote, type quotedMessageServerId } from '../messages/message-structured.js'
 import { ReaderError, record } from '../shared/input.js'
 import { hiddenAccountFilter } from './desktop-conversations.js'
 

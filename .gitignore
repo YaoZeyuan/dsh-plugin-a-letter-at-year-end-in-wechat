@@ -1,5 +1,6 @@
 node_modules/
-reader/dist/
+/dist/
+/reader/dist/
 doc/.vitepress/cache/
 doc/.vitepress/dist/
 *.tgz

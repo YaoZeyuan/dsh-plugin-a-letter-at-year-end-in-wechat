@@ -95,6 +95,7 @@ h2 { font-size: 1.28rem; font-weight: 650; margin: 0; }
 .inline-form > .field { flex: 1 1 0; }
 .dates { flex-wrap: wrap; gap: 9px; }
 .dates > .field { min-width: 135px; }
+.date-shortcuts { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
 .button {
   border: 1px solid var(--accent);
   background: var(--accent);

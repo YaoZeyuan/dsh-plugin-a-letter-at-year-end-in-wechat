@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { exportGroups, rankGroups, verifySource } from '../src/data.mjs'
+import { exportGroups, rankGroups, verifySource } from '../dist/data.js'
 import { createFixture } from './data-fixture.mjs'
 
 test('exports only selected groups from validated databases across two message shards', { timeout: 30_000 }, async t => {

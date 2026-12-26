@@ -1,0 +1,295 @@
+import 'reflect-metadata'
+import { lstat, readFile } from 'node:fs/promises'
+import type { IncomingMessage, RequestListener, ServerResponse } from 'node:http'
+import {
+  Catch, Controller, Get, HttpCode, HttpException, Inject, Module, NotFoundException,
+  Param, Post, Query, Req, Res, createParamDecorator,
+} from '@nestjs/common'
+import type { ArgumentsHost, DynamicModule, ExceptionFilter, ExecutionContext } from '@nestjs/common'
+import { NestFactory } from '@nestjs/core'
+import { ExpressAdapter } from '@nestjs/platform-express'
+import type { LetterState } from './contracts.js'
+import { fail, isId, isRecord, LetterService } from './service.js'
+
+export const PREFIX = '/wechat-year-end-letter'
+const webRoot = new URL('./web/', import.meta.url)
+const html = 'text/html; charset=utf-8'
+const csp = "default-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'"
+const missing = '找不到这个岁末来信页面'
+const assetTypes: Readonly<Record<string, string | undefined>> = {
+  js: 'text/javascript; charset=utf-8',
+  css: 'text/css; charset=utf-8',
+  svg: 'image/svg+xml',
+  png: 'image/png',
+  webp: 'image/webp',
+  woff2: 'font/woff2',
+}
+
+type ServiceOptions = ConstructorParameters<typeof LetterService>[0]
+type OpenFile = (target: string) => Promise<void>
+type Input = Record<string, unknown>
+type Lifetime = { stopping: boolean }
+const OPEN_FILE = Symbol('岁末来信本机文件打开')
+const LIFETIME = Symbol('岁末来信应用生命周期')
+
+function markLocalResponse(response: ServerResponse): void {
+  response.setHeader('Cache-Control', 'no-store')
+  response.setHeader('X-Content-Type-Options', 'nosniff')
+  response.setHeader('Referrer-Policy', 'no-referrer')
+}
+
+export function sendLetterError(error: unknown, response: ServerResponse): void {
+  if (response.headersSent || response.destroyed) return
+  const candidate = error instanceof HttpException ? error.getStatus() : isRecord(error) ? error.status : undefined
+  const status = typeof candidate === 'number' && Number.isInteger(candidate) && candidate >= 400 && candidate <= 599
+    ? candidate : 500
+  const detail = status !== 500 && !(error instanceof NotFoundException) && isRecord(error) && typeof error.message === 'string'
+    ? error.message : status === 404 ? missing : '岁末来信未能完成本机操作'
+  markLocalResponse(response)
+  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' })
+  response.end(JSON.stringify({ error: detail }))
+}
+
+@Catch()
+class LetterExceptionFilter implements ExceptionFilter {
+  catch(error: unknown, context: ArgumentsHost): void {
+    sendLetterError(error, context.switchToHttp().getResponse<ServerResponse>())
+  }
+}
+
+function assertActive(lifetime: Lifetime): void {
+  if (lifetime.stopping) fail(503, '岁末来信正在停止')
+}
+
+function assertGet(request: IncomingMessage): void {
+  if (request.method !== 'GET') fail(404, missing)
+}
+
+function pathId(value: string): string {
+  if (!isId(value)) fail(404, missing)
+  return value
+}
+
+function pathname(request: IncomingMessage): string {
+  return new URL(request.url ?? '/', 'http://localhost').pathname
+}
+
+const PanelInput = createParamDecorator(async (_: unknown, context: ExecutionContext): Promise<Input> => {
+  const request = context.switchToHttp().getRequest<IncomingMessage & { params?: { id?: string } }>()
+  if (request.params?.id !== undefined) pathId(request.params.id)
+  if (request.headers['x-year-end-letter'] !== '1') fail(403, '请在岁末来信面板中操作')
+  if (request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {
+    fail(415, '请提交 JSON 请求')
+  }
+  const chunks: Buffer[] = []
+  let length = 0
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
+    length += buffer.length
+    if (length > 1024 * 1024) fail(413, '所选群聊过多')
+    chunks.push(buffer)
+  }
+  try {
+    const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    if (isRecord(value)) return value
+  } catch { /* The response below covers invalid JSON and non-object values. */ }
+  fail(400, '请求参数有误')
+})
+
+async function sendWebFile(file: URL, type: string, head: boolean, response: ServerResponse): Promise<void> {
+  const stat = await lstat(file).catch(() => undefined)
+  if (!stat?.isFile()) fail(404, missing)
+  const bytes = head ? undefined : await readFile(file)
+  response.writeHead(200, {
+    'Content-Type': type,
+    'Content-Length': bytes?.byteLength ?? stat.size,
+    'Content-Security-Policy': csp,
+  })
+  response.end(bytes)
+}
+
+@Controller(PREFIX)
+class LetterPageController {
+  constructor(@Inject(LetterService) private readonly service: LetterService) {}
+
+  @Get()
+  async index(@Req() request: IncomingMessage, @Res() response: ServerResponse): Promise<void> {
+    const path = pathname(request)
+    if (path === PREFIX) {
+      response.writeHead(302, { Location: PREFIX + '/' })
+      response.end()
+      return
+    }
+    if (path !== PREFIX + '/') fail(404, missing)
+    await sendWebFile(new URL('index.html', webRoot), html, request.method === 'HEAD', response)
+  }
+
+  @Get('assets/:file')
+  async asset(@Param('file') file: string, @Req() request: IncomingMessage, @Res() response: ServerResponse): Promise<void> {
+    const resource = /^[A-Za-z0-9][A-Za-z0-9_-]{0,199}\.([a-z0-9]+)$/u.exec(file)
+    const type = resource && assetTypes[resource[1]]
+    if (!type || pathname(request) !== PREFIX + '/assets/' + file) fail(404, missing)
+    await sendWebFile(new URL('assets/' + file, webRoot), type, request.method === 'HEAD', response)
+  }
+
+  @Get('letters/:id')
+  async letter(@Param('id') id: string, @Query('download') download: unknown,
+    @Req() request: IncomingMessage, @Res() response: ServerResponse): Promise<void> {
+    assertGet(request)
+    if (pathname(request) !== PREFIX + '/letters/' + pathId(id)) fail(404, missing)
+    const file = await this.service.artifact(id, 'letter')
+    const bytes = await readFile(file)
+    if (download === '1') response.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent('来信.html'))
+    response.writeHead(200, { 'Content-Type': html })
+    response.end(bytes)
+  }
+}
+
+@Controller(PREFIX + '/api')
+class LetterTaskController {
+  constructor(
+    @Inject(LetterService) private readonly service: LetterService,
+    @Inject(OPEN_FILE) private readonly openFile: OpenFile,
+    @Inject(LIFETIME) private readonly lifetime: Lifetime,
+  ) {}
+
+  private change(action: string, input: Input, id?: string): Promise<LetterState> {
+    assertActive(this.lifetime)
+    return this.service.change(action, input, id)
+  }
+
+  private async open(id: string, kind: 'letter' | 'folder'): Promise<LetterState> {
+    const path = await this.service.artifact(pathId(id), kind)
+    assertActive(this.lifetime)
+    await this.openFile(path)
+    return this.service.state()
+  }
+
+  @Get('state')
+  state(@Req() request: IncomingMessage): LetterState {
+    assertGet(request)
+    return this.service.state()
+  }
+
+  @Post('start')
+  @HttpCode(200)
+  start(@PanelInput() input: Input): Promise<LetterState> {
+    return this.change('start', input)
+  }
+
+  @Post('stop')
+  @HttpCode(200)
+  stop(@PanelInput() input: Input): Promise<LetterState> {
+    return this.change('stop', input)
+  }
+
+  @Post('sources')
+  @HttpCode(200)
+  sources(@PanelInput() input: Input): Promise<LetterState> {
+    return this.change('sources', input)
+  }
+
+  @Post('verify')
+  @HttpCode(200)
+  verify(@PanelInput() input: Input): Promise<LetterState> {
+    return this.change('verify', input)
+  }
+
+  @Post('rank')
+  @HttpCode(200)
+  rank(@PanelInput() input: Input): Promise<LetterState> {
+    return this.change('rank', input)
+  }
+
+  @Post('export')
+  @HttpCode(200)
+  export(@PanelInput() input: Input): Promise<LetterState> {
+    return this.change('export', input)
+  }
+
+  @Post('tasks/:id/write')
+  @HttpCode(200)
+  write(@Param('id') id: string, @PanelInput() input: Input): Promise<LetterState> {
+    return this.change('write', input, id)
+  }
+
+  @Post('tasks/:id/cancel')
+  @HttpCode(200)
+  cancel(@Param('id') id: string, @PanelInput() input: Input): Promise<LetterState> {
+    return this.change('cancel', input, id)
+  }
+
+  @Post('tasks/:id/open')
+  @HttpCode(200)
+  openLetter(@Param('id') id: string, @PanelInput() _input: Input): Promise<LetterState> {
+    return this.open(id, 'letter')
+  }
+
+  @Post('tasks/:id/folder')
+  @HttpCode(200)
+  openFolder(@Param('id') id: string, @PanelInput() _input: Input): Promise<LetterState> {
+    return this.open(id, 'folder')
+  }
+}
+
+@Module({ controllers: [LetterPageController, LetterTaskController] })
+class LetterModule {
+  static forHost(options: ServiceOptions, openFile: OpenFile, lifetime: Lifetime): DynamicModule {
+    return {
+      module: LetterModule,
+      providers: [
+        { provide: LetterService, useFactory: () => new LetterService(options) },
+        { provide: OPEN_FILE, useValue: openFile },
+        { provide: LIFETIME, useValue: lifetime },
+      ],
+    }
+  }
+}
+
+function dispatch(express: RequestListener, request: IncomingMessage, response: ServerResponse): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      response.off('finish', done)
+      response.off('close', done)
+    }
+    const done = () => { cleanup(); resolve() }
+    if (response.destroyed || response.writableEnded) { resolve(); return }
+    response.once('finish', done)
+    response.once('close', done)
+    try { express(request, response) }
+    catch (error) { cleanup(); reject(error) }
+  })
+}
+
+export async function createLetterApplication(options: ServiceOptions, openFile: OpenFile) {
+  const lifetime: Lifetime = { stopping: false }
+  const adapter = new ExpressAdapter()
+  const express = adapter.getInstance<RequestListener>()
+  adapter.disable('x-powered-by')
+  adapter.enable('case sensitive routing')
+  adapter.use((_request: IncomingMessage, response: ServerResponse, next: () => void) => {
+    markLocalResponse(response)
+    next()
+  })
+  // Only DSH listens. Nest owns the controllers and providers behind its authenticated route.
+  const app = await NestFactory.create(LetterModule.forHost(options, openFile, lifetime), adapter, {
+    logger: false,
+    abortOnError: false,
+    bodyParser: false,
+  })
+  app.useGlobalFilters(new LetterExceptionFilter())
+  try { await app.init() }
+  catch (error) { await app.close().catch(() => {}); throw error }
+  let shutdown: Promise<void> | undefined
+  return {
+    async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+      assertActive(lifetime)
+      await dispatch(express, request, response)
+    },
+    close(): Promise<void> {
+      lifetime.stopping = true
+      shutdown ??= app.get(LetterService).change('stop').then(() => {}).finally(() => app.close())
+      return shutdown
+    },
+  }
+}

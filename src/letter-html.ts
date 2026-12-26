@@ -1,19 +1,20 @@
-function escapeHtml(text) {
-  return text.replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char])
+function escapeHtml(text: string) {
+  const entities: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }
+  return text.replace(/[&<>"']/g, char => entities[char])
 }
 
-function inline(text) {
+function inline(text: string) {
   return escapeHtml(text).replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
 }
 
-function paragraph(lines) {
+function paragraph(lines: readonly string[]) {
   return '<p>' + lines.map(inline).join('<br>\n') + '</p>'
 }
 
-export function renderLetter(markdown) {
+export function renderLetter(markdown: string) {
   if (typeof markdown !== 'string' || !markdown.trim()) throw new Error('DSH 没有生成来信内容')
-  const sections = []
-  let lines = []
+  const sections: string[] = []
+  let lines: string[] = []
   const flush = () => {
     if (lines.length) sections.push(paragraph(lines))
     lines = []

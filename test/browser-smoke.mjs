@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { createFixture } from './data-fixture.mjs'
+import { letterDateRanges } from '../web/src/format.ts'
 
 const playwrightEntry = process.env.YEAR_END_LETTER_PLAYWRIGHT
 assert.ok(playwrightEntry, '请用 run-dsh-smoke.ps1 -PlaywrightEntry 指定本机 Playwright 的入口')
@@ -59,12 +60,20 @@ try {
   }
   await page.getByText('本机服务未启动').waitFor()
   await page.getByRole('button', { name: '启动岁末来信' }).click()
-  await page.getByText('添加本机资料').click()
+  await page.getByText('添加本机资料', { exact: true }).click()
   await page.getByLabel('账号标识').fill(fixture.source.account)
   await page.getByLabel('微信数据库目录（绝对路径）').fill(fixture.source.databasePath)
   await page.getByRole('button', { name: '添加资料' }).click()
   await page.getByRole('button', { name: '验证读取' }).click()
   await page.getByText('验证通过', { exact: true }).waitFor()
+  const ranges = letterDateRanges()
+  assert.equal(await page.getByLabel('开始日期').inputValue(), ranges.annual.start)
+  assert.equal(await page.getByLabel('结束日期').inputValue(), ranges.annual.end)
+  await page.getByRole('button', { name: '最近 365 天' }).click()
+  assert.equal(await page.getByLabel('开始日期').inputValue(), ranges.recent.start)
+  assert.equal(await page.getByLabel('结束日期').inputValue(), ranges.recent.end)
+  await page.getByRole('button', { name: '恢复默认日期' }).click()
+  assert.equal(await page.getByLabel('开始日期').inputValue(), ranges.annual.start)
   await page.getByLabel('开始日期').fill(format.format(fixture.bounds.start))
   await page.getByLabel('结束日期').fill(format.format(fixture.bounds.end - 1))
   await page.getByRole('button', { name: '统计本人发言' }).click()

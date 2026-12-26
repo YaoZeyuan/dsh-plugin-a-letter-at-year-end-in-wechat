@@ -39,8 +39,13 @@ async function watch(check, label) {
   }
 }
 
-assert.match(await request('/'), /岁末来信/u)
-assert.match(await request('/app.js'), /verify/u)
+const page = await request('/')
+assert.match(page, /岁末来信/u)
+const script = /<script\b[^>]*\bsrc="([^"]+)"[^>]*>/iu.exec(page)?.[1]
+assert.ok(script, '须加载 Vue 构建产物')
+const scriptPath = new URL(script, new URL(base + '/', url)).pathname
+assert.ok(scriptPath.startsWith(base + '/assets/'))
+assert.ok((await request(scriptPath.slice(base.length))).length > 0)
 assert.equal((await request('/api/state')).running, false)
 assert.equal((await request('/api/start', {})).running, true)
 const added = await request('/api/sources', fixture.source)

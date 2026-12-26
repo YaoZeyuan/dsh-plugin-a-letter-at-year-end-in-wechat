@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { generateLetter } from '../src/model.mjs'
+import { generateLetter } from '../dist/model.js'
 
 function fakeDsh(calls) {
   return {

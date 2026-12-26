@@ -2,19 +2,34 @@ import { randomUUID } from 'node:crypto'
 import { lstat, rename, rm } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { runAnnualPreview, verifyLocalSource } from '../reader/dist/exports/annual-preview.js'
-import { runAnnualExport } from '../reader/dist/exports/annual-export-worker.js'
+import { runAnnualExport, type AnnualSession, type AnnualWorkerMessage } from '../reader/dist/exports/annual-export-worker.js'
 import { ReaderError } from '../reader/dist/shared/input.js'
+import type { AnnualBounds, ExportProgress, RankGroup, RankProgress, Source } from './contracts.js'
+
+export interface VerifySourceOptions {
+  signal?: AbortSignal
+}
+
+export interface RankOptions extends VerifySourceOptions {
+  onProgress?: (progress: RankProgress) => void
+}
+
+export interface ExportOptions extends VerifySourceOptions {
+  onProgress?: (progress: ExportProgress) => void
+}
+
+type ExportUpdate = Extract<AnnualWorkerMessage, { type: 'progress' | 'complete' }>
 
 const date = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' })
 
-function localPath(value, label) {
+function localPath(value: unknown, label: string) {
   if (typeof value !== 'string' || value.length > 4096 || !isAbsolute(value) || /^[/\\]{2}/.test(value) || value.includes('\0')) {
     throw new ReaderError(422, '请填写' + label + '的本机绝对路径')
   }
   return value
 }
 
-function checkedSource(source) {
+function checkedSource(source: Source): Source {
   if (typeof source?.account !== 'string' || !/^[\w.-]{1,128}$/.test(source.account)) {
     throw new ReaderError(422, '请填写有效的本机微信账号标识')
   }
@@ -25,7 +40,7 @@ function checkedSource(source) {
   }
 }
 
-function checkedBounds(bounds) {
+function checkedBounds(bounds: AnnualBounds): AnnualBounds {
   if (!Number.isSafeInteger(bounds?.start) || !Number.isSafeInteger(bounds?.end)
     || bounds.start < 0 || bounds.start >= bounds.end || bounds.end > 8.64e15) {
     throw new ReaderError(422, '请选择有效的导出时间范围')
@@ -33,27 +48,28 @@ function checkedBounds(bounds) {
   return { start: bounds.start, end: bounds.end }
 }
 
-async function ensureAbsent(path) {
+async function ensureAbsent(path: string) {
   try {
     await lstat(path)
   } catch (error) {
-    if (error.code === 'ENOENT') return
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return
     throw error
   }
   throw new ReaderError(409, '聊天记录文件夹已存在')
 }
 
-export async function verifySource(source, { signal = new AbortController().signal } = {}) {
+export async function verifySource(source: Source, { signal = new AbortController().signal }: VerifySourceOptions = {}) {
   return verifyLocalSource(checkedSource(source), signal)
 }
 
-export async function rankGroups(source, bounds, { signal = new AbortController().signal, onProgress = () => {} } = {}) {
+export async function rankGroups(source: Source, bounds: AnnualBounds, {
+  signal = new AbortController().signal, onProgress = () => {},
+}: RankOptions = {}): Promise<RankGroup[]> {
   const result = await runAnnualPreview(checkedSource(source), checkedBounds(bounds), onProgress, signal)
   return result.sessions.map(({ id, name, count }) => ({ id, name, count }))
 }
 
-function exportProgress(message) {
-  if (!['progress', 'complete'].includes(message.type)) return
+function exportProgress(message: ExportUpdate): ExportProgress {
   const view = message.annual_progress
   if (view?.phase === 'planning') {
     return {
@@ -68,12 +84,14 @@ function exportProgress(message) {
   }
 }
 
-export async function exportGroups(source, bounds, groups, target, { signal = new AbortController().signal, onProgress = () => {} } = {}) {
+export async function exportGroups(source: Source, bounds: AnnualBounds, groups: readonly RankGroup[], target: string, {
+  signal = new AbortController().signal, onProgress = () => {},
+}: ExportOptions = {}) {
   const credentials = checkedSource(source)
   const range = checkedBounds(bounds)
   if (!Array.isArray(groups) || !groups.length) throw new ReaderError(422, '请至少选择一个群聊')
-  const ids = new Set()
-  const sessions = groups.map(({ id, name, count }) => {
+  const ids = new Set<string>()
+  const sessions = groups.map(({ id, name, count }): AnnualSession => {
     if (typeof id !== 'string' || !/^[\w.-]{1,184}@chatroom$/.test(id) || ids.has(id)
       || typeof name !== 'string' || !Number.isSafeInteger(count) || count < 1) {
       throw new ReaderError(422, '群聊名单已失效，请重新统计后选择')
@@ -84,16 +102,17 @@ export async function exportGroups(source, bounds, groups, target, { signal = ne
   await ensureAbsent(target)
   const scope = date.format(range.start) + ' 至 ' + date.format(range.end - 1)
   const temporary = join(dirname(target), '.导出-' + randomUUID())
-  let completed
+  const result: { completed?: ExportUpdate } = {}
   try {
     await runAnnualExport({
       ...credentials, mode: 'export', contents: 'own-windows', bounds: range,
       sessions, target: temporary, scope,
     }, message => {
-      const progress = exportProgress(message)
-      if (progress) onProgress(progress)
-      if (message.type === 'complete') completed = message
+      if (message.type !== 'progress' && message.type !== 'complete') return
+      onProgress(exportProgress(message))
+      if (message.type === 'complete') result.completed = message
     }, signal)
+    const { completed } = result
     if (!completed?.count) throw new ReaderError(422, '所选群聊在此期间没有可导出的消息')
     signal.throwIfAborted()
     await ensureAbsent(target)

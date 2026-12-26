@@ -36,10 +36,16 @@ const measure = computed(() => {
   const value = phase.value.progress
   if (!value?.total || value.total <= 0) return
   const { checked, total } = value
+  const quick = props.task.quick
+  const incomplete = quick?.status === 'writing' && quick.stage === 'reading' ? quick.gaps?.batches.length ?? 0 : 0
+  const processed = Math.min(checked + incomplete, total)
+  const label = `${count.format(processed)} / ${count.format(total)} ${phase.value.unit}`
   return {
-    checked, total,
-    percent: percentage.format(Math.min(checked / total, 1)),
-    label: `${count.format(checked)} / ${count.format(total)} ${phase.value.unit}`,
+    processed, total,
+    percent: percentage.format(processed / total),
+    label: incomplete
+      ? `已处理 ${label}，其中 ${count.format(checked)} 批完整读完，${count.format(incomplete)} 批有遗漏`
+      : label,
   }
 })
 
@@ -68,7 +74,7 @@ const clock = computed(() => [Math.floor(elapsed.value / 60), elapsed.value % 60
       <span v-if="measure" class="percent">{{ measure.percent }}</span>
     </div>
     <progress v-if="measure" class="progress" data-task-progress :aria-label="phase.text"
-      :max="measure.total" :value="measure.checked"></progress>
+      :max="measure.total" :value="measure.processed" :aria-valuetext="measure.label"></progress>
     <div class="line timing">
       <span v-if="measure">{{ measure.label }}<template v-if="active"> · 并行处理中 {{ active }} 项</template></span>
       <span title="从本页显示此步骤起计时">当前耗时 {{ clock }}</span>

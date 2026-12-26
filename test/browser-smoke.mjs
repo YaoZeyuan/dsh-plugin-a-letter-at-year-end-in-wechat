@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, readdir, rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { pathToFileURL } from 'node:url'
 import { createFixture } from './data-fixture.mjs'
 import { letterDateRanges } from '../web/src/format.ts'
@@ -341,14 +342,25 @@ try {
   page.on('request', request => {
     if (request.method() === 'POST' && new URL(request.url()).pathname === handoffPath) handoffRequests++
   })
+  await detail.getByRole('button', { name: '交给 DSH 写信', exact: true }).waitFor()
+  await detail.getByRole('radio', { name: '快速模式', exact: true }).check()
+  await detail.locator('[data-task-write]').click()
+  await detail.locator('[data-task-status][data-status="failed"]').waitFor({ timeout: 120_000 })
+  assert.match(await detail.locator('[data-task-quick-error]').innerText(), /没有返回完整来信/u)
+  const retry = detail.locator('[data-task-handoff-retry]')
+  assert.equal((await retry.innerText()).trim(), '用 DSH 对话重新写信')
+  assert.ok(await retry.isEnabled(), '快速模式未写完时可以使用已收集的材料重新写信')
+  assert.equal(handoffRequests, 0, '失败后应等用户主动选择 DSH 对话')
   const [handoff] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === handoffPath),
-    panel.getByRole('button', { name: '交给 DSH 写信' }).click(),
+    retry.click(),
   ])
   assert.ok(handoff.ok(), '应成功向普通 DSH 对话提交写信消息')
   const task = (await handoff.json()).tasks.find(item => item.id === id)
   assert.match(task?.sessionId, /^session-[0-9a-f-]{36}$/u)
   assert.equal(task.status, 'submitted')
+  assert.equal(task.quick?.stage, 'writing', '交接前已完成摘记，在写信阶段失败')
+  assert.equal(task.quick?.status, 'failed')
   const letterConversation = page.locator(`[data-conversation-session="${task.sessionId}"]:visible`)
   await letterConversation.waitFor()
   await letterConversation.getByText('岁末来信已生成。', { exact: true }).waitFor({ timeout: 120_000 })
@@ -363,6 +375,7 @@ try {
     throw new Error('合成来信返回页面未显示完成状态 ' + text.slice(0, 360), { cause: failure })
   })
   assert.equal(await framePath(), taskPath)
+  assert.equal(await detail.locator('[data-task-handoff-retry]').count(), 0, '已有写信对话时无需再次交接')
   await detail.locator('[data-task-session]').click()
   await letterConversation.waitFor()
   assert.equal(handoffRequests, 1, '再次打开对话不应重复提交提示词')
@@ -385,6 +398,10 @@ try {
     const inputs = join(directory, '聊天记录')
     const texts = (await readdir(inputs)).filter(name => name.endsWith('.txt'))
     assert.equal(texts.length, 4, '三个会话 TXT 和一个索引')
+    const prompt = await readFile(join(directory, '写信提示词.md'), 'utf8')
+    assert.match(prompt, /摘记索引\.txt/u)
+    const noteIndex = await readFile(join(directory, '摘记索引.txt'), 'utf8')
+    assert.match(noteIndex, /快速版\/阅读笔记\/[a-f0-9]{64}\.md · 文件 1 第/u)
     const index = await readFile(join(inputs, '导出索引.txt'), 'utf8')
     assert.match(index, /岁末来信/)
     const file = await readFile(join(directory, '来信.html'), 'utf8')
@@ -402,19 +419,21 @@ try {
   assert.equal(await scrollPage.evaluate(el => getComputedStyle(el).scrollbarWidth), 'none')
   // Give the short synthetic letter a second page without modifying its saved file.
   await reading.locator('body').evaluate(el => { el.style.minHeight = '300vh' })
+  // A hidden iframe can stop receiving animation frames. Keep the wait bounded in Node.
+  const waitForScroll = async condition => {
+    for (let i = 0; i < 60; i++) {
+      if (await scrollPage.evaluate(condition)) return true
+      await sleep(25)
+    }
+    return false
+  }
   await heading.click()
   await page.keyboard.press('PageDown')
-  await scrollPage.evaluate(async el => {
-    for (let i = 0; i < 60 && !el.scrollTop; i++) await new Promise(requestAnimationFrame)
-  })
-  assert.ok(await scrollPage.evaluate(el => el.scrollTop > 0), '隐藏滚动条后仍应支持键盘翻页')
+  assert.ok(await waitForScroll(el => el.scrollTop > 0), '隐藏滚动条后仍应支持键盘翻页')
   await scrollPage.evaluate(el => el.scrollTo(0, el.scrollHeight))
   await previewFrame.hover()
   await page.mouse.wheel(0, -400)
-  await scrollPage.evaluate(async el => {
-    for (let i = 0; i < 60 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1; i++) await new Promise(requestAnimationFrame)
-  })
-  assert.ok(await scrollPage.evaluate(el => el.scrollTop + el.clientHeight < el.scrollHeight - 1), '仍可用滚轮向上读信')
+  assert.ok(await waitForScroll(el => el.scrollTop + el.clientHeight < el.scrollHeight - 1), '仍可用滚轮向上读信')
   await letterPreview.getByRole('button', { name: '关闭预览' }).click()
   await letterPreview.waitFor({ state: 'hidden' })
   await closeShelf()

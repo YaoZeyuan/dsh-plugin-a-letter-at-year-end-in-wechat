@@ -239,11 +239,14 @@ test('the quick workflow and the DSH conversation reuse TXT and keep separate le
       await writeFile(join(target, '调试群.txt'), '已选中的合成材料')
       await writeFile(join(target, '其他.txt'), '索引外的合成材料')
     }
+    const gaps = { total: 8, batches: [2, 6], fragments: 3, characters: 984 }
     quickWriter.write = async ({ onProgress, signal }) => {
       if (++writes === 1) {
+        onProgress({ stage: 'reading', checked: 6, total: 8, gaps })
         onProgress({ stage: 'merging', checked: 1, total: 3, round: 2, active: 2 })
         await delay(5000, undefined, { signal })
       }
+      onProgress({ stage: 'reading', checked: 8, total: 8 })
       return '一封新的来信'
     }
     conversation.create = async cwd => {
@@ -269,15 +272,18 @@ test('the quick workflow and the DSH conversation reuse TXT and keep separate le
     assert.equal(queued.mode, 'quick')
     await waitFor(() => ({ status: get(queued.id)?.quick?.stage }), 'merging')
     assert.deepEqual(get(queued.id).quick.progress, { checked: 1, total: 3, round: 2, active: 2 })
+    assert.deepEqual(get(queued.id).quick.gaps, gaps, '阅读遗漏保留到合并阶段')
     await assert.rejects(service.change('delete', { confirm: true }, queued.id), { status: 409 })
     await service.change('cancel', {}, queued.id)
     await waitFor(() => get(queued.id).quick, 'cancelled')
     assert.deepEqual(get(queued.id).quick.progress, { checked: 1, total: 3, round: 2, active: 0 })
     const snapshot = JSON.parse(await readFile(join(dataDir, 'tasks', queued.id, 'task.json'), 'utf8'))
     assert.deepEqual(snapshot.quick.progress, get(queued.id).quick.progress)
+    assert.deepEqual(snapshot.quick.gaps, gaps, '取消时保存遗漏')
     assert.ok(get(queued.id).hasMaterials)
     await service.change('quick', {}, queued.id)
     await waitFor(() => get(queued.id).quick, 'completed')
+    assert.equal(get(queued.id).quick.gaps, undefined, '重新阅读时用本次的实际覆盖情况替换旧记录')
     const old = await service.artifact(queued.id, 'letter', 'quick')
     await assert.rejects(service.change('resume', {}, queued.id), { status: 422 })
     const resumed = (await service.change('resume', { mode: 'free' }, queued.id)).tasks[0]
@@ -448,13 +454,17 @@ test('missing caps route writing requests to a single conversation, while collec
   assert.deepEqual(counters, { writes: 1, conversations: 3, sends: 3 })
 
   // Simulate a local I/O failure after the complete Markdown was persisted.
-  options.quickWriter.write = async ({ directory }) => {
+  const gaps = { total: 141, batches: [23, 25], fragments: 2, characters: 1024 }
+  options.quickWriter.write = async ({ directory, onProgress }) => {
     counters.writes++
+    onProgress({ stage: 'reading', checked: 139, total: 141, gaps })
+    onProgress({ stage: 'writing', checked: 1, total: 1 })
     await mkdir(join(directory, '快速版', '来信.html'))
     return '完整的 Markdown 正文'
   }
   const retry = (await service.change('resume', { mode: 'quick' }, id)).tasks[0]
   assert.equal((await waitFor(() => byId(retry.id)?.quick, 'failed')).stage, 'rendering')
+  assert.deepEqual(byId(retry.id).quick.gaps, gaps, '排版失败后仍然知道哪些片段没能读到')
   const output = join(dataDir, 'tasks', retry.id, '快速版')
   assert.equal(await readFile(join(output, '来信.md'), 'utf8'), '完整的 Markdown 正文')
   await service.change('stop')
@@ -463,9 +473,57 @@ test('missing caps route writing requests to a single conversation, while collec
   const restarted = new LetterService(options)
   await restarted.change('start')
   await restarted.change('prepare', { id: selectedId, consent: true })
+  assert.deepEqual(restarted.state().tasks.find(item => item.id === retry.id).quick.gaps, gaps)
   await restarted.change('quick', {}, retry.id)
   await waitFor(() => restarted.state().tasks.find(item => item.id === retry.id)?.quick, 'completed')
   assert.match(await readFile(join(output, '来信.html'), 'utf8'), /完整的 Markdown 正文/)
   assert.deepEqual(counters, { writes: 2, conversations: 3, sends: 3 })
+  assert.deepEqual(restarted.state().savedLetters.find(item => item.id === retry.id).quick.gaps, gaps)
+
+  // A failed run can hand the original folder to DSH, with old and new complete
+  // notes in source order. No model output or chat text goes into the prompt.
+  cap = true
+  const key = 'a'.repeat(64), key2 = 'b'.repeat(64)
+  options.quickWriter.write = async ({ notesDirectory }) => {
+    await mkdir(notesDirectory, { recursive: true })
+    await writeFile(join(notesDirectory, key + '.md'), '旧版合成笔记')
+    await writeFile(join(notesDirectory, key2 + '.md'), '新版合成笔记')
+    const rows = [
+      { stage: 'plan', batches: 141 },
+      { stage: '摘记', batch: 'r25.2', action: 'skip', cause: 'refused', ranges: [
+        { source: 1, firstLine: 3, lastLine: 4, byteOffset: 116, bytes: 28 },
+      ] },
+      { stage: '摘记', batch: 'r25.1', outcome: 'cached', key: key2 },
+      { stage: '摘记', batch: 'r3', outcome: 'saved', key },
+      { stage: '摘记', batch: 'r4', outcome: 'saved', key: '../private' },
+      { stage: '合并', batch: 'r5', outcome: 'saved', key },
+      { stage: '摘记', batch: 'r6', outcome: 'saved', key: 'c'.repeat(64) },
+    ]
+    await writeFile(join(notesDirectory, '运行-00000000-0000-0000-0000-000000000000.jsonl'),
+      rows.map(row => JSON.stringify(row)).join('\n') + '\n{"truncated"')
+    throw new Error('模拟快速模式失败')
+  }
+  let cwd, prompt
+  options.conversation.create = async directory => { cwd = directory; return 'session-test-' + (++counters.conversations) }
+  options.conversation.send = async (_session, _request, text) => { counters.sends++; prompt = text }
+  const interrupted = (await restarted.change('resume', { mode: 'quick' }, id)).tasks[0]
+  await waitFor(() => restarted.state().tasks.find(item => item.id === interrupted.id)?.quick, 'failed')
+  assert.equal(counters.conversations, 3)
+  await restarted.change('handoff', {}, interrupted.id)
+  await restarted.change('handoff', {}, interrupted.id)
+  assert.equal(counters.conversations, 4)
+  assert.equal(counters.sends, 4)
+  assert.equal(cwd, join(dataDir, 'tasks', interrupted.id))
+  assert.match(prompt, /摘记索引\.txt/u)
+  assert.doesNotMatch(prompt, /一朵花|合成笔记|private/u)
+  const index = await readFile(join(cwd, '摘记索引.txt'), 'utf8')
+  assert.ok(index.includes('快速版/阅读笔记/' + key + '.md'))
+  assert.ok(index.includes('快速版/阅读笔记/' + key2 + '.md'))
+  assert.ok(index.indexOf('r3 ·') < index.indexOf('r25.1 ·'))
+  assert.match(index, /r25\.2 · 略过.*偏移 116/u)
+  assert.doesNotMatch(index, /r[456] ·|private|一朵花|合成笔记/u)
   await restarted.change('stop')
+  const history = new LetterService(options)
+  await history.loadHistory()
+  assert.deepEqual(history.state().savedLetters.find(item => item.id === retry.id).quick.gaps, gaps, '未登录时重读也能查看遗漏')
 })

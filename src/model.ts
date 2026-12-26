@@ -2,13 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { open, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { LetterInput } from './contracts.js'
+import type { LetterInput, ReadingGaps } from './contracts.js'
 import {
   type ChatPart, type ChatRange, escapedLength, listedExports, loadBatch, planBatches,
-  prepareNotesDirectory, readNote, saveNote, splitToFit,
+  prepareNotesDirectory, readNote, saveNote, splitReading, splitToFit,
 } from './workflow-materials.js'
 import {
-  type DshModelContext, type Prompt, type Stage, concurrency, inputSize,
+  type DshModelContext, type Prompt, type Stage, characters, concurrency, inputSize,
   RequestProblem, resolveRoute, WorkflowClient,
 } from './workflow-model.js'
 
@@ -23,22 +23,13 @@ const shortInstruction: Record<Stage, string> = {
   合并: '把笔记压缩到原长的三分之一以内，保留日期、原话、说话人及〔来源号:行号〕。',
   写信: '据材料写一封简短完整的岁末来信。只写 Markdown 正文，转述内容，不要使用引号或直接引语。',
 }
+function sourceRanges(parts: ChatPart[]) {
+  return parts.map(({ source, firstLine, lastLine, byteOffset, text }) =>
+    ({ source, firstLine, lastLine, byteOffset, bytes: Buffer.byteLength(text) }))
+}
+
 type Evidence = Record<string, string>
 type Material = { 聊天材料: ChatPart[] } | { 摘记: string[]; 已阅读聊天文件数?: number; 核对原文?: Evidence }
-
-function splitReading(parts: ChatPart[]): ChatPart[][] {
-  if (parts.length > 1) {
-    const half = Math.ceil(parts.length / 2)
-    return [parts.slice(0, half), parts.slice(half)]
-  }
-  const part = parts[0]
-  const chars = Array.from(part.text)
-  if (chars.length < 2) return []
-  const left = chars.slice(0, Math.floor(chars.length / 2)).join('')
-  const line = part.firstLine + left.split('\n').length - 1
-  return [[{ ...part, text: left, lastLine: line - Number(left.endsWith('\n')) }],
-    [{ ...part, text: part.text.slice(left.length), byteOffset: part.byteOffset + Buffer.byteLength(left), firstLine: line }]]
-}
 
 // Independent jobs can finish in any order. Only their original indices determine
 // the order in which evidence reaches the next pass.
@@ -55,7 +46,7 @@ async function ordered<T>(count: number, work: (index: number) => Promise<T>, si
       } catch (error) {
         firstError ??= error
         if (++failures >= 3 || !(error instanceof RequestProblem) ||
-          error.kind === 'blocked' || error.kind === 'throttle') halt = true
+          error.kind === 'blocked' || error.kind === 'refused' || error.kind === 'throttle') halt = true
       }
     }
   }
@@ -156,8 +147,12 @@ export async function generateLetter(ctx: DshModelContext, {
     }
   }
 
+  const gaps: ReadingGaps = { batches: [], fragments: 0, characters: 0, total: 0 }
+  let sourceCount = files.length
   const draftInput = (notes: string[], evidence?: Evidence) => ({
-    摘记: notes, 已阅读聊天文件数: files.length, ...(evidence && { 核对原文: evidence }),
+    摘记: notes, 已阅读聊天文件数: sourceCount,
+    ...(gaps.fragments ? { 未能读取的片段数: gaps.fragments } : {}),
+    ...(evidence && { 核对原文: evidence }),
   })
   const templates: [Stage, Material][] = [['摘记', { 聊天材料: [] }], ['合并', { 摘记: [] }], ['写信', draftInput([])]]
   for (const [stage, empty] of templates) {
@@ -168,73 +163,138 @@ export async function generateLetter(ctx: DshModelContext, {
   const mergeRoom = model.budget - inputSize(prompt('合并', { 摘记: [] }))
   const batches = await planBatches(files, readRoom, signal)
   if (!batches.length) throw new Error('本任务没有可以写信的聊天材料。')
+  gaps.total = batches.length
+  const included: ChatRange[][] = new Array(batches.length)
   const journal = cache ? await open(join(cache, '运行-' + randomUUID() + '.jsonl'), 'ax', 0o600) : undefined
   async function log(entry: object) {
     if (journal) await journal.appendFile(JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n')
   }
   const client = new WorkflowClient(ctx, model, signal, log)
+  async function request(stage: Stage, material: Material, id: string, first: Prompt, recovery: boolean): Promise<string> {
+    try {
+      return await client.complete(stage, id, first, 1)
+    } catch (error) {
+      signal.throwIfAborted()
+      if (!(error instanceof RequestProblem) || error.kind === 'blocked' || error.kind === 'refused') throw error
+      if (error.kind === 'temporary' || error.kind === 'throttle') {
+        await log({ stage, batch: id, action: 'retry', cause: error.kind })
+        if (error.kind === 'temporary') await delay(300, undefined, { signal })
+        return client.complete(stage, id, first, 2)
+      }
+      if (recovery) throw error
+      if (error.kind === 'limit') {
+        await log({ stage, batch: id, action: 'shorten_instructions' })
+        return client.complete(stage, id, prompt(stage, material, true), 2)
+      }
+      // Context overflow gets only one recovery step. Reading is split in
+      // readBatch so its successful ranges also govern local citation lookups.
+      if ('聊天材料' in material) throw error
+      await log({ stage, batch: id, action: 'reduce_notes' })
+      const groups = groupNotes(material.摘记, Math.floor(mergeRoom / 2))
+      const reduced = []
+      for (const [i, group] of groups.entries()) {
+        reduced.push(await complete('合并', { 摘记: group }, id + '.' + (i + 1), true))
+      }
+      return stage === '写信'
+        ? client.complete('写信', id, prompt('写信', draftInput(reduced), true), 2)
+        : reduced.join('\n')
+    }
+  }
+
   async function complete(stage: Stage, material: Material, id: string, recovery = false): Promise<string> {
     signal.throwIfAborted()
     const first = prompt(stage, material, recovery)
     const key = createHash('sha256').update(JSON.stringify([2, model.route, client.effort(stage), first])).digest('hex')
     const file = cache && stage !== '写信' ? join(cache, key + '.md') : undefined
+    const ranges = '聊天材料' in material ? sourceRanges(material.聊天材料) : undefined
+    const refusal = cache && stage === '摘记' ? join(cache, key + '.refused') : undefined
     if (file) {
       const existing = await readNote(file, signal)
       if (existing) {
-        await log({ stage, batch: id, outcome: 'cached', key })
+        await log({ stage, batch: id, outcome: 'cached', key, ranges })
         return existing
       }
     }
+    // Persist an explicit decision separately from complete notes. Resuming
+    // walks only the previous split tree; old generic failures are not refusals.
+    if (refusal && await readNote(refusal, signal) === 'CONTENT_REFUSED') {
+      await log({ stage, batch: id, outcome: 'cached_refusal', key })
+      throw new RequestProblem('refused', '此前模型明确拒绝了这段材料。')
+    }
     let text: string
     try {
-      text = await client.complete(stage, id, first, 1)
+      text = await request(stage, material, id, first, recovery)
     } catch (error) {
       signal.throwIfAborted()
-      if (recovery || !(error instanceof RequestProblem) || error.kind === 'blocked') throw error
-      if (error.kind === 'context') {
-        // Split only the offending unit. Subrequests are already the recovery;
-        // never recursively split them or append incomplete output to a retry.
-        if ('聊天材料' in material) {
-          const pieces = splitReading(material.聊天材料)
-          if (!pieces.length) throw error
-          const results = []
-          for (const [i, parts] of pieces.entries()) {
-            results.push(await complete('摘记', { 聊天材料: parts }, id + '.' + (i + 1), true))
-          }
-          text = results.join('\n')
-        } else {
-          const groups = groupNotes(material.摘记, Math.floor(mergeRoom / 2))
-          const reduced = []
-          for (const [i, group] of groups.entries()) {
-            reduced.push(await complete('合并', { 摘记: group }, id + '.' + (i + 1), true))
-          }
-          text = stage === '写信'
-            ? await client.complete('写信', id, prompt('写信', draftInput(reduced), true), 2)
-            : reduced.join('\n')
-        }
-      } else {
-        if (error.kind === 'temporary') await delay(300, undefined, { signal })
-        const retry = error.kind === 'limit' ? prompt(stage, material, true) : first
-        text = await client.complete(stage, id, retry, 2)
+      if (refusal && error instanceof RequestProblem && error.kind === 'refused') {
+        await saveNote(refusal, 'CONTENT_REFUSED', signal)
       }
+      throw error
     }
     if (file) {
       await saveNote(file, text, signal)
-      await log({ stage, batch: id, outcome: 'saved', key })
+      await log({ stage, batch: id, outcome: 'saved', key, ranges })
     }
     return text
   }
 
+  async function readBatch(index: number) {
+    const accepted: ChatRange[] = []
+    const notes: string[] = []
+    let fragments = 0, omitted = 0
+    async function visit(parts: ChatPart[], id: string, contextRecovery = false): Promise<void> {
+      signal.throwIfAborted()
+      try {
+        const text = await complete('摘记', { 聊天材料: parts }, id, contextRecovery)
+        notes.push(text)
+        for (const part of parts) {
+          accepted.push({ file: files[part.source - 1], offset: part.byteOffset, size: Buffer.byteLength(part.text),
+            firstLine: part.firstLine, lastLine: part.lastLine, previousDate: part.previousDate })
+        }
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!(error instanceof RequestProblem)) throw error
+        const refused = error.kind === 'refused'
+        if (!refused && (contextRecovery || error.kind !== 'context')) throw error
+        const length = parts.reduce((sum, part) => sum + characters(part.text), 0)
+        const skip = refused && length < 1000
+        if (!skip && length < 2) throw error
+        await log({ stage: '摘记', batch: id, action: skip ? 'skip' : 'split', cause: error.kind, characters: length,
+          ranges: sourceRanges(parts) })
+        if (skip) {
+          fragments++
+          omitted += length
+          return
+        }
+        // Each child still gets a real attempt, even when under 1,000 characters.
+        // Keep a single worker for this branch and never combine partial output.
+        const halves = splitReading(parts, length)
+        for (const [i, half] of halves.entries()) {
+          await visit(half, id + '.' + (i + 1), contextRecovery || !refused)
+        }
+      }
+    }
+    await visit(await loadBatch(batches[index], signal), 'r' + (index + 1))
+    included[index] = accepted
+    if (fragments) {
+      gaps.batches.push(index + 1)
+      gaps.fragments += fragments
+      gaps.characters += omitted
+    }
+    return notes.join('\n')
+  }
+
   async function pass<T>(stage: 'reading' | 'merging', count: number, work: (index: number) => Promise<T>, round?: number) {
     let checked = 0, active = 0
-    const report = () => onProgress({ stage, checked, total: count, active, ...(round && { round }) })
+    const report = () => onProgress({ stage, checked, total: count, active, ...(round && { round }),
+      ...(stage === 'reading' && gaps.fragments ? { gaps: { ...gaps, batches: gaps.batches.toSorted((a, b) => a - b) } } : {}) })
     report()
     return ordered(count, async index => {
       active++
       report()
       try {
         const result = await work(index)
-        checked++
+        if (stage !== 'reading' || !gaps.batches.includes(index + 1)) checked++
         return result
       } finally {
         active--
@@ -245,8 +305,12 @@ export async function generateLetter(ctx: DshModelContext, {
 
   try {
     await log({ stage: 'plan', batches: batches.length, maxTokens: model.maxTokens, budget: model.budget })
-    let notes = await pass('reading', batches.length, async i =>
-      complete('摘记', { 聊天材料: await loadBatch(batches[i], signal) }, 'r' + (i + 1)))
+    let notes = (await pass('reading', batches.length, readBatch)).filter(Boolean)
+    if (gaps.fragments) {
+      sourceCount = new Set(included.flat().map(range => range.file.source)).size
+      await log({ stage: 'reading', outcome: 'incomplete', ...gaps })
+      if (!notes.length) throw new Error('模型拒绝了全部阅读材料，没有可用的摘记。请检查材料范围或更换模型后继续。')
+    }
     let round = 0
     let stalled = false
     const draftSize = (items: string[]) => inputSize(prompt('写信', draftInput(items)))
@@ -276,7 +340,7 @@ export async function generateLetter(ctx: DshModelContext, {
     }
     onProgress({ stage: 'writing', checked: 0, total: 1 })
     const room = model.budget - inputSize(prompt('写信', draftInput(notes, {})))
-    const evidence = room > 0 ? await evidenceFor(notes, batches, room, signal) : {}
+    const evidence = room > 0 ? await evidenceFor(notes, included, room, signal) : {}
     const material = draftInput(notes, Object.keys(evidence).length ? evidence : undefined)
     const output = await complete('写信', material, 'letter')
     let markdown = verifyReferences(output, evidence)

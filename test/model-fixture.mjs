@@ -25,6 +25,7 @@ class LetterFixture extends LlmAdapter {
   constructor(sessions) {
     super()
     this.sessions = sessions
+    this.failNextDraft = browserSmoke
   }
 
   async listModels(provider) {
@@ -60,7 +61,10 @@ class LetterFixture extends LlmAdapter {
         throw new Error('完整输入超出模型输出上限的 30%')
       }
       if (stage === '写信') {
-        result = '## 合成材料来信\n\n这是 **快速模式** 的 Markdown 验收成品。'
+        // Only the browser retry scenario gets an incomplete first draft.
+        // Reading and merging still succeed so there are real notes to hand off.
+        result = this.failNextDraft ? '# 合成材料来信' : '## 合成材料来信\n\n这是 **快速模式** 的 Markdown 验收成品。'
+        this.failNextDraft = false
       } else {
         result = '- 合成群聊中有可核对的本人发言。'
       }

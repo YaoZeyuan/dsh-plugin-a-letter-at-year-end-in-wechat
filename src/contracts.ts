@@ -48,7 +48,16 @@ export interface ExportProgress {
   currentTotal?: number
 }
 
+/** Only batches with unread fragments, numbered from 1 in the original reading plan. */
+export interface ReadingGaps {
+  batches: number[]
+  fragments: number
+  characters: number
+  total: number
+}
+
 export interface LetterProgress {
+  gaps?: ReadingGaps
   stage: 'reading' | 'merging' | 'writing' | 'rendering'
   checked: number
   total: number
@@ -82,6 +91,7 @@ export interface RankJob {
 }
 
 export interface QuickLetterSummary {
+  gaps?: ReadingGaps
   status: 'writing' | 'completed' | 'failed' | 'cancelled'
   stage?: LetterProgress['stage']
   progress?: { checked: number; total?: number; active?: number; round?: number }

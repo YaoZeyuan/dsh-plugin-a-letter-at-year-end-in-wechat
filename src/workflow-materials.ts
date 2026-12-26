@@ -267,6 +267,37 @@ export async function loadBatch(ranges: readonly ChatRange[], signal: AbortSigna
   return parts
 }
 
+// Divide by Unicode code points across all sources, not by the number of files.
+// Prefer a nearby line break, but keep shrinking even for a single very long line.
+export function splitReading(parts: readonly ChatPart[], length: number): [ChatPart[], ChatPart[]] {
+  if (length < 2) throw new Error('这段材料已经无法拆分。')
+  let remaining = Math.floor(length / 2)
+  for (const [index, part] of parts.entries()) {
+    const count = characters(part.text)
+    if (remaining === count) return [parts.slice(0, index + 1), parts.slice(index + 1)]
+    if (remaining > count) {
+      remaining -= count
+      continue
+    }
+    const chars = Array.from(part.text)
+    const radius = Math.min(120, Math.floor(length / 10))
+    let cut = remaining
+    for (let d = 0; d <= radius; d++) {
+      if (chars[remaining - d - 1] === '\n') { cut = remaining - d; break }
+      if (chars[remaining + d - 1] === '\n') { cut = remaining + d; break }
+    }
+    if (cut === count) return [parts.slice(0, index + 1), parts.slice(index + 1)]
+    const left = chars.slice(0, cut).join('')
+    const firstLine = part.firstLine + left.split('\n').length - 1
+    const before = { ...part, text: left, lastLine: firstLine - Number(left.endsWith('\n')) }
+    const after = { ...part, text: part.text.slice(left.length), firstLine,
+      byteOffset: part.byteOffset + Buffer.byteLength(left) }
+    for (const match of left.matchAll(/^--- (\d{4}-\d{2}-\d{2}) ---\r?$/gmu)) after.previousDate = match[1]
+    return [[...parts.slice(0, index), before], [after, ...parts.slice(index + 1)]]
+  }
+  throw new Error('材料长度与拆分范围不一致。')
+}
+
 export async function prepareNotesDirectory(task: string, directory: string, notesDirectory: string) {
   const subpath = relative(resolve(directory), resolve(notesDirectory))
   if (!subpath || subpath === '..' || subpath.startsWith('..' + sep) || isAbsolute(subpath)) {

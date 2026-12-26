@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, reactive, ref, useId, watch } from 'vue'
 import { RouterLink } from 'vue-router'
-import type { TaskSummary } from '../../src/contracts.js'
+import type { ReadingGaps, TaskSummary } from '../../src/contracts.js'
 import { ROOT, taskActive, type TaskAction } from './api.js'
-import { beijingDay, dateTime } from './format.js'
+import { beijingDay, count, dateTime } from './format.js'
 import LetterSeal from './LetterSeal.vue'
 import PostalStamp from './PostalStamp.vue'
 import TaskProgress from './TaskProgress.vue'
@@ -36,6 +36,18 @@ const chosenModes = reactive<Record<string, WritingMode | undefined>>({})
 const modes: WritingMode[] = ['free', 'quick']
 const previewDialog = ref<HTMLDialogElement>()
 const preview = ref<LetterVersion>()
+const previewGaps = computed(() => {
+  const letter = preview.value
+  if (letter?.mode === 'quick') return visible.value.find(task => task.id === letter.id)?.quick?.gaps
+})
+
+function gapSummary(gaps: ReadingGaps) {
+  return `快速版有 ${count.format(gaps.fragments)} 个片段没能读到，共 ${count.format(gaps.characters)} 字`
+}
+
+function gapDetail(gaps: ReadingGaps) {
+  return `共 ${count.format(gaps.total)} 批材料，第 ${gaps.batches.join('、')} 批有遗漏。原文仍保留在本机存档里。`
+}
 
 const labels: Record<TaskSummary['status'], string> = {
   exporting: '正在收集材料', ready: '材料已就绪', writing: '正在写信',
@@ -78,6 +90,7 @@ function displayStatus(task: TaskSummary): TaskSummary['status'] {
     if (task.hasLetter || task.quick?.hasLetter) return 'completed'
     return task.sessionId || task.mode === 'free' ? task.status : task.quick?.status ?? task.status
   }
+  if (retryInDsh(task)) return 'failed'
   if (mode(task) === 'free' || !task.hasMaterials) return task.status
   return task.quick?.status ?? 'ready'
 }
@@ -87,6 +100,10 @@ function canGenerate(task: TaskSummary) {
     (mode(task) === 'quick' ? !task.quick?.hasLetter : !task.sessionId && !task.hasLetter)
 }
 
+function retryInDsh(task: TaskSummary) {
+  return task.hasMaterials && task.quick?.status === 'failed' && !task.hasLetter && !task.sessionId
+}
+
 function quickInterrupted(task: TaskSummary) {
   return task.quick?.status === 'failed' || task.quick?.status === 'cancelled'
 }
@@ -94,7 +111,11 @@ function quickInterrupted(task: TaskSummary) {
 function quickProgress(task: TaskSummary) {
   const progress = task.quick?.progress
   if (!progress?.total) return ''
-  if (task.quick?.stage === 'reading') return `已读完 ${progress.checked} / ${progress.total} 批材料。`
+  if (task.quick?.stage === 'reading') {
+    const incomplete = task.quick.gaps?.batches.length
+    if (incomplete) return `已完整读完 ${progress.checked} 批，另有 ${incomplete} 批有遗漏。`
+    return `已读完 ${progress.checked} / ${progress.total} 批材料。`
+  }
   if (task.quick?.stage === 'merging') return `已整理 ${progress.checked} / ${progress.total} 组笔记。`
   return ''
 }
@@ -234,7 +255,7 @@ onMounted(() => {
           </p>
           <p v-if="detail && verified && task.error && (!task.hasMaterials || mode(task) === 'free')"
             class="task-error" data-task-error>{{ task.error }}</p>
-          <p v-if="detail && verified && mode(task) === 'quick' && task.quick?.error"
+          <p v-if="detail && verified && task.quick?.error && (mode(task) === 'quick' || (retryInDsh(task) && !task.error))"
             class="task-error" data-task-quick-error>{{ task.quick.error }}</p>
 
           <div v-if="detail && canGenerate(task)" class="invitation">
@@ -248,24 +269,32 @@ onMounted(() => {
               <p v-else class="intro">{{ mode(task) === 'quick' ? '从收好的材料里，写一封给自己的信。'
                 : '另开一段 DSH 对话，一起慢慢改。' }}</p>
               <p v-if="mode(task) === 'quick'">如果写信时读不到模型的输出上限，会改用 DSH 对话。</p>
-              <p v-if="!task.sessionId && (mode(task) === 'free' || quickInterrupted(task))">
+              <p v-if="!retryInDsh(task) && !task.sessionId && (mode(task) === 'free' || quickInterrupted(task))">
                 DSH 对话会{{ task.quick ? '重新' : '' }}读取材料，可能产生额外用量或请求工具授权。
               </p>
-              <p>使用远程模型时，相关聊天内容可能会发送给模型提供方。</p>
+              <p v-if="!retryInDsh(task)">使用远程模型时，相关聊天内容可能会发送给模型提供方。</p>
               <div v-if="mode(task) === 'quick'" class="task-actions">
                 <button class="button" data-task-write type="button"
                   :disabled="busy || quickAvailable !== true" @click="emit('action', task.id, 'quick')">
                   {{ task.quick ? '继续写信' : '生成来信' }}
                 </button>
-                <button v-if="quickInterrupted(task) && !task.sessionId && !task.hasLetter && handoffAvailable"
+                <button v-if="task.quick?.status === 'cancelled' && !task.sessionId && !task.hasLetter && handoffAvailable"
                   class="text-link" type="button" :disabled="busy" @click="handoff(task)">交给 DSH 对话</button>
               </div>
-              <template v-else>
+              <template v-else-if="!retryInDsh(task)">
                 <button class="button" data-task-write type="button" :disabled="busy || !handoffAvailable"
                   @click="handoff(task)">{{ task.error ? '重新交给 DSH 写信' : '交给 DSH 写信' }}</button>
-                <p v-if="!handoffAvailable" class="notice">当前无法打开写信对话，请检查 DSH 设置。</p>
               </template>
             </template>
+            <div v-if="retryInDsh(task)" class="handoff-retry">
+              <p>点下方按钮后，DSH 会在新对话里用这份材料重新写信，也可以参考已保存的摘记。无需重新收集。</p>
+              <p>DSH 可能补读原文，产生额外用量或请求工具授权。使用远程模型时，相关聊天内容可能会发送给模型提供方。</p>
+              <button class="button" data-task-handoff-retry type="button" :disabled="busy || !handoffAvailable"
+                @click="handoff(task)">用 DSH 对话重新写信</button>
+            </div>
+            <p v-if="!handoffAvailable && (mode(task) === 'free' || retryInDsh(task))" class="notice">
+              当前无法打开写信对话，请检查 DSH 设置。
+            </p>
           </div>
 
           <template v-for="version in versions(task)" :key="version">
@@ -287,7 +316,7 @@ onMounted(() => {
             </div>
           </template>
 
-          <template v-if="task.sessionId && (!detail || mode(task) === 'free')">
+          <template v-if="task.sessionId && (!detail || mode(task) === 'free' || task.quick?.status === 'failed')">
             <div v-if="detail && !task.hasLetter" class="invitation">
               <p class="intro">这次，留一把椅子给你。</p>
               <p>你可以在对话里补充一件往事，或请它换一种语气。来信保存好以后，回这里也能拆信。</p>
@@ -300,6 +329,12 @@ onMounted(() => {
             </div>
           </template>
         </template>
+
+        <details v-if="task.quick?.gaps && (detail ? mode(task) === 'quick' || retryInDsh(task) : !history || task.quick.hasLetter)"
+          class="reading-gaps">
+          <summary>{{ gapSummary(task.quick.gaps) }}</summary>
+          <p>{{ gapDetail(task.quick.gaps) }}</p>
+        </details>
 
         <div v-if="verified && task.hasMaterials" class="task-actions" :hidden="compact">
           <button class="text-link" data-task-folder type="button"
@@ -318,6 +353,10 @@ onMounted(() => {
               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
             保存这封信
           </a>
+          <details v-if="previewGaps" class="reading-gaps">
+            <summary>{{ gapSummary(previewGaps) }}</summary>
+            <p>{{ gapDetail(previewGaps) }}</p>
+          </details>
         </header>
         <iframe :src="letterUrl(preview)" title="岁末来信 HTML" sandbox="" referrerpolicy="no-referrer"></iframe>
       </template>
@@ -363,6 +402,7 @@ onMounted(() => {
 .cancellation { border-top: 1px solid var(--line); padding-top: 20px; }
 .invitation { color: var(--muted); line-height: 1.8; font-size: 14px; }
 .invitation p { margin: 6px 0 14px; }
+.handoff-retry { margin-top: 20px; padding-top: 12px; border-top: 1px solid var(--line); }
 .writing-modes {
   display: flex;
   flex-wrap: wrap;
@@ -420,7 +460,11 @@ onMounted(() => {
 }
 .letter-preview[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
 .letter-preview::backdrop { background: linear-gradient(#0c182593, #0c182593), var(--scene) center / cover no-repeat #142435; }
-.letter-preview-header { display: flex; justify-content: space-between; gap: 12px; padding: 6px 5px 16px; }
+.letter-preview-header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 12px; padding: 6px 5px 16px; }
+.reading-gaps { grid-column: 2; flex-basis: 100%; min-width: 0; color: var(--muted); font-size: 13px; line-height: 1.7; }
+.reading-gaps p { max-height: 15dvh; overflow: auto; margin: .35em 0 0; overflow-wrap: anywhere; }
+.detail .task > .reading-gaps { margin-top: 12px; }
+.delivered .reading-gaps, .letter-preview-header .reading-gaps { color: #fff0d1; text-shadow: 0 1px 6px #0c1527; }
 .letter-preview-header .text-link { color: #fff4dd; text-shadow: 0 2px 6px #1a1715; font-size: 15px; }
 .letter-preview iframe { width: 100%; height: 100%; border: 0; background: var(--panel); border-radius: 3px; }
 @media (prefers-reduced-motion: no-preference) {

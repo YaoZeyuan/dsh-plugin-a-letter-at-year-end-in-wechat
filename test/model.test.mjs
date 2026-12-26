@@ -179,9 +179,12 @@ test('32 workers refill free slots immediately, retaining source order', { timeo
     if (label !== '摘记') return { text: '已读' }
     active++
     peak = Math.max(peak, active)
-    if (list.length === 33) { reached33 = !firstFinished; unblock() }
-    if (list.length === 1) { await waitFor33; firstFinished = true }
-    else await new Promise(resolve => setTimeout(resolve, 30))
+    // Keep the first 31 requests busy until the 32nd frees a slot. This
+    // checks the limit and refill without depending on disk speed or timers.
+    const request = list.length
+    if (request === 33) { reached33 = !firstFinished; unblock() }
+    if (request < 32) await waitFor33
+    if (request === 1) firstFinished = true
     active--
     return { text: String(input.聊天材料[0].byteOffset) }
   })
@@ -317,4 +320,94 @@ test('a failed reading preserves all successful batches and resumes only missing
   await generateLetter(second.ctx, { directory, notesDirectory })
   assert.equal(second.calls.filter(x => x.label === '摘记').length, 1)
   assert.equal(second.calls[0].input.聊天材料[0].byteOffset, 0)
+})
+
+const refusal = {
+  reason: { kind: 'error', failure: { code: 'CONTENT_REFUSED', message: '不要记录敏感详情' } },
+  text: '拒绝前的残缺回复',
+}
+
+test('refused readings bisect by Unicode character, preserve good halves and exclude skipped bytes from evidence', async t => {
+  const { directory } = await makeExport(t, '🌟'.repeat(1000) + '拒' + '甲'.repeat(2999))
+  const notesDirectory = join(directory, '笔记')
+  const progress = []
+  const first = scripted(256000, ({ label, input }) => {
+    if (label !== '摘记') return { text: '这是一封信。' }
+    const part = input.聊天材料[0]
+    return part.text.includes('拒') ? refusal : { text: '位置' + part.byteOffset + '〔1:1〕' }
+  })
+  const input = { directory, notesDirectory, onProgress: item => progress.push(item) }
+  assert.equal(await generateLetter(first.ctx, input), '这是一封信。')
+  const reads = first.calls.filter(call => call.label === '摘记').map(call => call.input.聊天材料[0])
+  assert.deepEqual(reads.map(p => [...p.text].length), [4000, 2000, 1000, 1000, 500, 500, 2000])
+  assert.deepEqual(reads.map(p => p.byteOffset), [0, 0, 0, 4000, 4000, 5500, 7000])
+  const draft = first.calls.at(-1).input
+  assert.deepEqual(draft.摘记, ['位置0〔1:1〕\n位置5500〔1:1〕\n位置7000〔1:1〕'])
+  assert.doesNotMatch(JSON.stringify(draft), /拒|残缺|敏感/u)
+  assert.equal(draft.未能读取的片段数, 1)
+  assert.ok(draft.核对原文['1:1'].includes('🌟'))
+  const reading = progress.filter(p => p.stage === 'reading').at(-1)
+  assert.equal(reading.checked, 0)
+  assert.deepEqual(reading.gaps, { batches: [1], total: 1, fragments: 1, characters: 500 })
+  const files = await readdir(notesDirectory)
+  assert.equal(files.filter(s => s.endsWith('.md')).length, 3)
+  const logs = await readFile(join(notesDirectory, files.find(s => s.endsWith('.jsonl'))), 'utf8')
+  assert.doesNotMatch(logs, /详情|残缺|🌟|甲/u)
+  const entries = logs.trim().split('\n').map(JSON.parse)
+  assert.equal(entries.filter(x => x.code === 'CONTENT_REFUSED' && x.phase === 'stream').length, 4)
+  assert.equal(entries.filter(x => x.action === 'split').length, 3)
+  assert.equal(entries.find(x => x.action === 'skip').batch, 'r1.1.2.1')
+  const retry = scripted(256000, () => ({}))
+  await generateLetter(retry.ctx, input)
+  assert.deepEqual(retry.calls.map(x => x.label), ['写信'])
+  assert.deepEqual(retry.calls[0].input, draft)
+})
+
+test('a refused 1000-character reading gets two attempts on new material, while 999 refused characters cannot produce a letter', async t => {
+  const { directory, chats } = await makeExport(t, '人'.repeat(1000))
+  const first = scripted(256000, (_, calls) => calls.length === 1 ? refusal : {})
+  await generateLetter(first.ctx, { directory })
+  assert.deepEqual(first.calls.map(x => x.input.聊天材料?.[0].text.length), [1000, 500, 500, undefined])
+  assert.equal(first.calls.at(-1).input.未能读取的片段数, undefined)
+  await writeFile(join(chats, '读书群.txt'), '人'.repeat(999))
+  const second = scripted(256000, () => refusal)
+  await assert.rejects(generateLetter(second.ctx, { directory }), /没有可用的摘记/u)
+  assert.equal(second.calls.length, 1)
+})
+
+test('splitting a multi-file batch retains source numbers, line boundaries and dates without duplicating text', async t => {
+  const { directory, chats } = await makeExport(t, '甲'.repeat(300))
+  const content = '--- 2026-01-01 ---\n' + '乙'.repeat(280) + '\n' + '丙'.repeat(600)
+  await writeFile(join(chats, '另一本.txt'), content)
+  await writeFile(join(chats, '导出索引.txt'), '\n另一本.txt · 范围内本人 1 条 · 导出 1 条', { flag: 'a' })
+  const run = scripted(256000, (_, calls) => calls.length === 1 ? refusal : {})
+  await generateLetter(run.ctx, { directory })
+  const pieces = run.calls.slice(1, 3).flatMap(call => call.input.聊天材料)
+  assert.deepEqual(pieces.map(part => part.source), [1, 2, 2])
+  assert.equal(pieces.map(part => part.text).join(''), '甲'.repeat(300) + content)
+  assert.equal(pieces[2].firstLine, 3)
+  assert.equal(pieces[2].previousDate, '2026-01-01')
+  assert.equal(pieces[2].byteOffset, Buffer.byteLength(pieces[1].text))
+})
+
+test('only an explicit reading refusal can omit material, never a transport error, failed preparation or refusal to draft', async t => {
+  const { directory } = await makeExport(t, '片段'.repeat(800))
+  const temporary = scripted(256000, (_, calls) => calls.length === 1
+    ? { reason: { kind: 'error', failure: { code: 'TRANSPORT' } } } : {})
+  await generateLetter(temporary.ctx, { directory })
+  assert.deepEqual(temporary.calls.map(x => x.label), ['摘记', '摘记', '写信'])
+  assert.deepEqual(temporary.calls[0].input, temporary.calls[1].input)
+  const auth = scripted(256000, () => ({ reason: { kind: 'error', failure: { code: 'ACCOUNT_TOKEN_INVALID' } } }))
+  await assert.rejects(generateLetter(auth.ctx, { directory }), /重新登录/u)
+  assert.equal(auth.calls.length, 1)
+  const unknown = scripted(256000, () => ({ reason: { kind: 'error', failure: { message: 'CONTENT_REFUSED' } } }))
+  await assert.rejects(generateLetter(unknown.ctx, { directory }), /查看运行日志/u)
+  assert.equal(unknown.calls.length, 1)
+  const prepare = scripted(256000, () => ({}))
+  prepare.ctx.llm.prepareCall = async () => { throw Object.assign(new Error(), { code: 'CONTENT_REFUSED' }) }
+  await assert.rejects(generateLetter(prepare.ctx, { directory }), /准备模型/u)
+  assert.equal(prepare.calls.length, 0)
+  const final = scripted(256000, ({ label }) => label === '写信' ? refusal : {})
+  await assert.rejects(generateLetter(final.ctx, { directory }), /写信.*拒绝/u)
+  assert.equal(final.calls.length, 2)
 })

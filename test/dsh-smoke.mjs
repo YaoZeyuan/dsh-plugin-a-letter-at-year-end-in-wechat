@@ -120,6 +120,12 @@ const markup = await request('/letters/' + id)
 assert.match(markup, /<!DOCTYPE html>[\s\S]+<h1>岁末来信<\/h1>/u)
 assert.match(markup, /TsangerJinKai02/u, '成品应内嵌字体配置')
 assert.notEqual(quickHtml, markup, '快速模式和自由模式应分别保存')
+for (const [path, original] of [[quickPath, quickHtml], ['/letters/' + id + '?mode=free', markup]]) {
+  const preview = await request(path + '&preview=1')
+  assert.match(preview, /scrollbar-width: none/u, '嵌入预览隐藏滚动条')
+  assert.equal(await request(path + '&preview=1&download=1'), original, '下载必须返回原信')
+  assert.equal(await request(path), original, '预览不修改原信')
+}
 assert.equal(await request(quickPath), quickHtml, 'DSH 自由版不得覆盖快速版')
 let fallbackSessionId
 // Only exercise deletion on a new task from this isolated synthetic profile.

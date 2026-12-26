@@ -17,6 +17,17 @@ const webRoot = new URL('./web/', import.meta.url)
 const html = 'text/html; charset=utf-8'
 const csp = "default-src 'self'; img-src 'self' https://qlogo.cn https://*.qlogo.cn https://qpic.cn https://*.qpic.cn; form-action 'self'; base-uri 'none'; frame-ancestors 'self'"
 const letterPolicy = "sandbox; default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+// The sandboxed letter owns its own scrollbars. Keep this style out of saved HTML.
+const readingStyle = `<style media="screen">
+  :root, body { scrollbar-width: none !important; }
+  :root::-webkit-scrollbar, body::-webkit-scrollbar { display: none !important; }
+</style>`
+
+function previewLetter(bytes: Buffer): string {
+  // Free-mode letters can omit the head and body tags.
+  return bytes.toString('utf8').replace(/<\/(?:head|body|html)\s*>|$/iu, tag => readingStyle + tag)
+}
+
 const missing = '找不到这个岁末来信页面'
 const assetTypes: Readonly<Record<string, string | undefined>> = {
   js: 'text/javascript; charset=utf-8',
@@ -165,6 +176,7 @@ class LetterPageController {
 
   @Get('letters/:id')
   async letter(@Param('id') id: string, @Query('download') download: unknown, @Query('mode') mode: unknown,
+    @Query('preview') preview: unknown,
     @Req() request: IncomingMessage, @Res() response: ServerResponse): Promise<void> {
     assertGet(request)
     if (pathname(request) !== PREFIX + '/letters/' + pathId(id)) fail(404, missing)
@@ -173,7 +185,7 @@ class LetterPageController {
     const bytes = await readFile(file)
     if (download === '1') response.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent('来信.html'))
     response.writeHead(200, { 'Content-Type': html, 'Content-Security-Policy': letterPolicy })
-    response.end(bytes)
+    response.end(preview === '1' && download !== '1' ? previewLetter(bytes) : bytes)
   }
 }
 

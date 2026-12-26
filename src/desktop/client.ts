@@ -63,17 +63,34 @@
           min-height: 30px;
           padding: 3px 7px;
           border-radius: var(--dsw-radius-md, 8px);
-          background: light-dark(#e8f5ee, #233b30);
-          border: 1px solid light-dark(#a6c9b6, #557c66);
-          color: light-dark(#245540, #bcf0d2);
+          background-color: #172c41;
+          border: 1px solid #142b4066;
+          color: #fff1d1;
+          box-shadow: inset 0 0 0 1px #ffffff0f;
+          text-shadow: 0 1px 3px #0a1b2f;
           font: inherit;
           font-weight: 600;
           line-height: 1.2;
           white-space: nowrap;
           cursor: pointer;
         }
-        .year-end-letter-entry[data-wide] button { min-height: 38px; }
-        .year-end-letter-entry button:hover { background: light-dark(#dceee3, #2b483b); }
+        .year-end-letter-entry[data-wide] button {
+          --winter-scene: url("/dsh/wechat-year-end-letter/assets/winter-letter.webp");
+          min-height: 38px;
+          letter-spacing: .1em;
+          background-image:
+            linear-gradient(90deg, transparent, #142b42aa 28%, #14293ff5 49%, #132a40f2 60%, #10243955 70%, transparent 82%),
+            var(--winter-scene), var(--winter-scene);
+          background-position: center, right 77%, left 76%;
+          background-size: cover, auto 118px, 170% auto;
+          background-repeat: no-repeat;
+        }
+        .year-end-letter-entry button:hover { filter: brightness(1.13); }
+        .year-end-letter-entry button:active { filter: brightness(.96); }
+        .year-end-letter-entry button:focus-visible { outline: 2px solid #b6733a; outline-offset: 2px; }
+        @media (prefers-reduced-motion: no-preference) {
+          .year-end-letter-entry button { transition: filter .2s; }
+        }
         .year-end-letter-entry [role="status"] { margin: 4px 0 0; font-size: 12px; }
       `
 

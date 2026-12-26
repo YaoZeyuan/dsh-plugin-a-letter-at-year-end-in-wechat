@@ -159,6 +159,15 @@ try {
     await welcome.getByRole('button', { name: /^(继续|Continue)$/u }).click()
     await welcome.waitFor({ state: 'hidden' })
     await entry.waitFor()
+    const winter = await entry.evaluate(async button => {
+      const css = getComputedStyle(button).backgroundImage
+      const image = new Image()
+      image.src = css.match(/url\("([^"]+winter-letter\.webp)"\)/u)?.[1] ?? ''
+      await image.decode()
+      return new URL(image.src).pathname
+    })
+    assert.equal(winter, pageUrl.pathname + 'assets/winter-letter.webp', '侧栏应加载首页插画')
+    await entry.screenshot({ path: join(root, 'sidebar.png') })
     preview = await seedCurrentConversation(page, rightPane)
     await composer.waitFor()
     originalComposer = await composer.elementHandle()
@@ -386,7 +395,26 @@ try {
   await letterPreview.waitFor()
   const previewFrame = letterPreview.locator('iframe[title="岁末来信 HTML"]')
   assert.equal(await previewFrame.getAttribute('sandbox'), '')
-  await previewFrame.contentFrame().getByRole('heading', { name: '岁末来信', exact: true }).waitFor()
+  const reading = previewFrame.contentFrame()
+  const heading = reading.getByRole('heading', { name: '岁末来信', exact: true })
+  await heading.waitFor()
+  const scrollPage = reading.locator('html')
+  assert.equal(await scrollPage.evaluate(el => getComputedStyle(el).scrollbarWidth), 'none')
+  // Give the short synthetic letter a second page without modifying its saved file.
+  await reading.locator('body').evaluate(el => { el.style.minHeight = '300vh' })
+  await heading.click()
+  await page.keyboard.press('PageDown')
+  await scrollPage.evaluate(async el => {
+    for (let i = 0; i < 60 && !el.scrollTop; i++) await new Promise(requestAnimationFrame)
+  })
+  assert.ok(await scrollPage.evaluate(el => el.scrollTop > 0), '隐藏滚动条后仍应支持键盘翻页')
+  await scrollPage.evaluate(el => el.scrollTo(0, el.scrollHeight))
+  await previewFrame.hover()
+  await page.mouse.wheel(0, -400)
+  await scrollPage.evaluate(async el => {
+    for (let i = 0; i < 60 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1; i++) await new Promise(requestAnimationFrame)
+  })
+  assert.ok(await scrollPage.evaluate(el => el.scrollTop + el.clientHeight < el.scrollHeight - 1), '仍可用滚轮向上读信')
   await letterPreview.getByRole('button', { name: '关闭预览' }).click()
   await letterPreview.waitFor({ state: 'hidden' })
   await closeShelf()

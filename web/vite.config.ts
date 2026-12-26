@@ -9,5 +9,13 @@ export default defineConfig({
   build: {
     outDir: fileURLToPath(new URL('../dist/web', import.meta.url)),
     emptyOutDir: true,
+    // The DSH sidebar runs outside Vite and shares the boot screen's illustration.
+    rolldownOptions: {
+      output: {
+        assetFileNames: asset => asset.names.includes('winter-letter.webp')
+          ? 'assets/winter-letter.webp'
+          : 'assets/[name]-[hash][extname]',
+      },
+    },
   },
 })

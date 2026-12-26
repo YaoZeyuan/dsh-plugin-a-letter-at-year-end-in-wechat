@@ -122,9 +122,8 @@ function timestamp(task: TaskSummary) {
 function letterUrl(letter: LetterVersion, asDownload = false) {
   const params = new URLSearchParams()
   if (letter.mode === 'quick') params.set('mode', 'quick')
-  if (asDownload) params.set('download', '1')
-  const query = params.toString()
-  return ROOT + '/letters/' + encodeURIComponent(letter.id) + (query ? '?' + query : '')
+  params.set(asDownload ? 'download' : 'preview', '1')
+  return ROOT + '/letters/' + encodeURIComponent(letter.id) + '?' + params.toString()
 }
 
 const delivered = computed(() => {

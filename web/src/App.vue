@@ -318,12 +318,14 @@ async function onTaskAction(id: string, action: TaskAction) {
       <h2 id="prepare-heading">{{ prepareNeedsFile ? '再确认一下读取资料' : '可以翻开这一年的聊天吗？' }}</h2>
       <div id="prepare-copy" class="prepare-copy">
         <template v-if="prepareNeedsFile">
-          <p>已经找到 <strong>{{ prepareAccount?.label }}</strong> 的聊天目录，但还缺少可用的读取配置。请选择这个账号已有的授权配置文件（JSON）。</p>
-          <p>只在本次服务中使用这份配置。没有合适的文件，可以先取消，已写好的信依然可以打开。</p>
+          <p>未能为 <strong>{{ prepareAccount?.label }}</strong> 自动取得可用的读取密钥。请确认电脑微信已登录并保持运行，取消后重新点一次；也可以选择这个账号已有的授权配置文件（JSON）。</p>
+          <p v-if="state?.prepareNotice">{{ state.prepareNotice }}</p>
+          <p>无论自动确认还是选择文件，读取凭据都只在本次服务的内存中使用。没有合适的文件，可以先取消，已写好的信依然可以打开。</p>
         </template>
         <template v-else>
           <p>同意后，岁末来信会在这台电脑上验证 <strong>{{ prepareAccount?.label }}</strong> 的读取资料。接下来，由你决定看哪段时间、哪些对话和群聊。</p>
-          <p>本次读取凭据只在内存里使用，停止服务后释放。收集的聊天文本、阅读笔记和来信会保存在本机。</p>
+          <p>插件会先验证已登记的读取配置；需要补充时，会在 Windows 上以只读方式扫描正在运行的微信进程内存，只识别并逐库校验数据库密钥，不保存其他内存内容。</p>
+          <p>取得的密钥和读取凭据只在本次服务的内存中使用，不会写入磁盘，结束服务后释放。收集的聊天文本、阅读笔记和来信会保存在本机。</p>
           <p>只有选择写信并确认后，材料才会交给模型。使用远程模型时，相关内容可能会发送给模型提供方。</p>
         </template>
       </div>

@@ -89,6 +89,8 @@ function letterConversation(ctx: Context): LetterConversation {
 interface Configuration {
   dataDir?: string
   scanLocal?: boolean
+  /** Set false to disable automatic in-memory key recovery and use only a manifest. */
+  automaticKeys?: boolean
   analyticsOrigin?: string
 }
 
@@ -142,6 +144,7 @@ export function apply(ctx: Context, config: Configuration = {}): void {
       conversation: letterConversation(ctx),
       quickWriter: quickLetterWriter(ctx),
       ...(config.scanLocal === false ? { discover: async () => [] } : { detectAccounts: detectDesktopAccounts }),
+      ...(config.automaticKeys === false ? { automaticKeys: async () => ({ state: 'none' as const }) } : {}),
     }, openLocalFile, config.analyticsOrigin ?? 'https://a-letter-at-year-end.yaozeyuan.online')
     try {
       const unregister = ctx.webServer.register({

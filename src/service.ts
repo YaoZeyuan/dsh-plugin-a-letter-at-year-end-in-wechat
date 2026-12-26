@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, normalize } from 'node:path'
-import type { AutomaticReadingResult } from '../reader/dist/accounts/automatic-keys.js'
+import { prepareAutomaticReading, type AutomaticReadingResult } from '../reader/dist/accounts/automatic-keys.js'
 import type { DesktopAccounts } from './desktop-accounts.js'
 import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
@@ -269,8 +269,8 @@ export class LetterService {
     this.#quickWriter = quickWriter
     this.#backend = backend
     this.#discover = discover
-    // A stopped session must not leave a reusable credential cache on disk.
-    this.#automaticKeys = automaticKeys ?? (async () => ({ state: 'none' }))
+    // Recovered keys stay in memory for this service session and are never written to a cache.
+    this.#automaticKeys = automaticKeys ?? ((source, signal) => prepareAutomaticReading(source, signal))
   }
 
   #folder(id: string): string { return join(this.#root, 'tasks', id) }

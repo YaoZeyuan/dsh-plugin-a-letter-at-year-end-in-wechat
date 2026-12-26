@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -161,6 +161,9 @@ test('the quick workflow and the DSH conversation reuse TXT and keep separate le
   const rank = await waitFor(() => service.state().rank, 'completed')
   await service.change('export', { rankId: rank.id, groupIds: rank.groups.map(group => group.id) })
   const task = await waitFor(() => service.state().tasks[0], 'ready')
+  assert.equal(task.groupCount, 1)
+  assert.equal(task.mode, undefined)
+  assert.equal(quickAttempts, 0)
   const startedQuick = await service.change('quick', {}, task.id)
   assert.equal(startedQuick.tasks[0].quick.status, 'writing')
   const quickFailure = await waitFor(() => service.state().tasks[0].quick, 'failed')
@@ -211,11 +214,128 @@ test('the quick workflow and the DSH conversation reuse TXT and keep separate le
   assert.equal(cold.state().savedLetters[0]?.quick?.hasLetter, true)
   assert.equal(await readFile(await cold.artifact(task.id, 'letter', 'quick'), 'utf8'), quickHtml)
   await service.change('start')
+  await assert.rejects(service.change('delete', { confirm: true }, task.id), { status: 409 })
   const other = await service.change('sources', { account: 'second', databasePath: dataDir })
   await service.change('prepare', { id: other.selectedId, consent: true })
   assert.equal(service.state().tasks.length, 0)
+  await assert.rejects(service.change('resume', { mode: 'quick' }, task.id), { status: 404 })
+  await assert.rejects(service.change('delete', { confirm: true }, task.id), { status: 404 })
   await assert.rejects(service.artifact(task.id, 'folder'), { status: 404 })
   await service.change('prepare', { id: firstId, consent: true })
   assert.equal(await readFile(await service.artifact(task.id, 'letter'), 'utf8'), revision)
+  await t.test('one confirmation starts writing, reuses a checked archive and preserves the original', async () => {
+    let exports = 0
+    let writes = 0
+    let sessions = 0
+    const requests = []
+    const entry = '调试群.txt · 范围内本人 2 条 · 导出 3 条'
+    backend.exportGroups = async (_source, _bounds, _groups, target) => {
+      exports++
+      await mkdir(target)
+      await writeFile(join(target, '导出索引.txt'), entry)
+      await writeFile(join(target, '调试群.txt'), '已选中的合成材料')
+      await writeFile(join(target, '其他.txt'), '索引外的合成材料')
+    }
+    quickWriter.write = async ({ onProgress, signal }) => {
+      if (++writes === 1) {
+        onProgress({ stage: 'merging', checked: 1, total: 3 })
+        await delay(5000, undefined, { signal })
+      }
+      return '一封新的来信'
+    }
+    conversation.create = async cwd => {
+      ++sessions
+      assert.equal(await readFile(join(cwd, '聊天记录', '调试群.txt'), 'utf8'), '已选中的合成材料')
+      if (sessions === 1) {
+        await assert.rejects(readFile(join(cwd, '聊天记录', '其他.txt')), { code: 'ENOENT' })
+        await assert.rejects(readFile(join(cwd, '快速版', '来信.html')), { code: 'ENOENT' })
+      }
+      return 'session-new-' + sessions
+    }
+    conversation.send = async (id, request) => {
+      requests.push([id, request])
+      if (requests.length === 1) throw new Error('合成对话回执丢失')
+    }
+    await service.change('rank', { start: '2026-01-01', end: '2026-12-31' })
+    const result = await waitFor(() => service.state().rank, 'completed')
+    const input = { rankId: result.id, groupIds: result.groups.map(group => group.id) }
+    const get = id => service.state().tasks.find(item => item.id === id)
+    await assert.rejects(service.change('export', { ...input, mode: 'unknown' }), { status: 422 })
+    const queued = (await service.change('export', { ...input, mode: 'quick' })).tasks[0]
+    assert.equal(queued.status, 'exporting')
+    assert.equal(queued.mode, 'quick')
+    await waitFor(() => ({ status: get(queued.id)?.quick?.stage }), 'merging')
+    assert.deepEqual(get(queued.id).quick.progress, { checked: 1, total: 3 })
+    await assert.rejects(service.change('delete', { confirm: true }, queued.id), { status: 409 })
+    await service.change('cancel', {}, queued.id)
+    await waitFor(() => get(queued.id).quick, 'cancelled')
+    assert.ok(get(queued.id).hasMaterials)
+    await service.change('quick', {}, queued.id)
+    await waitFor(() => get(queued.id).quick, 'completed')
+    const old = await service.artifact(queued.id, 'letter', 'quick')
+    await assert.rejects(service.change('resume', {}, queued.id), { status: 422 })
+    const resumed = (await service.change('resume', { mode: 'free' }, queued.id)).tasks[0]
+    assert.notEqual(queued.id, resumed.id)
+    assert.equal(resumed.groupCount, 1)
+    assert.equal(resumed.archiveId, queued.id)
+    const failed = await waitFor(() => get(resumed.id), 'failed')
+    assert.ok(failed.hasMaterials)
+    assert.match(failed.error, /回执丢失/u)
+    await service.change('handoff', {}, resumed.id)
+    assert.equal(get(resumed.id).sessionId, 'session-new-1')
+    await service.refreshState()
+    await service.change('handoff', {}, resumed.id)
+    assert.equal(sessions, 1)
+    assert.equal(requests.length, 2)
+    assert.deepEqual(requests[0], requests[1])
+    const copy = (await service.change('resume', { mode: 'quick' }, resumed.id)).tasks[0]
+    await waitFor(() => get(copy.id).quick, 'completed')
+    assert.equal(copy.archiveId, queued.id)
+    assert.notEqual(await service.artifact(copy.id, 'letter', 'quick'), old)
+    assert.equal(await service.artifact(queued.id, 'letter', 'quick'), old)
+    assert.equal(get(resumed.id).sessionId, 'session-new-1')
+    assert.equal(exports, 1)
+    const source = await service.artifact(queued.id, 'folder')
+    await writeFile(join(source, '聊天记录', '导出索引.txt'), '../' + entry)
+    const invalid = (await service.change('resume', { mode: 'free' }, queued.id)).tasks[0]
+    assert.equal((await waitFor(() => get(invalid.id), 'failed')).hasMaterials, false)
+    await assert.rejects(service.change('delete', { confirm: true }, invalid.id), { status: 409 })
+    assert.equal(sessions, 1)
+    const free = (await service.change('export', { ...input, mode: 'free' })).tasks[0]
+    assert.equal((await waitFor(() => get(free.id), 'submitted')).sessionId, 'session-new-2')
+    assert.equal(exports, 2)
+
+    await writeFile(join(source, '聊天记录', '导出索引.txt'), entry)
+    const remove = (id, body = { confirm: true }) => service.change('delete', body, id)
+    await assert.rejects(remove(queued.id, {}), { status: 422 })
+    await assert.rejects(remove(queued.id, { confirm: true, path: dataDir }), { status: 422 })
+    await assert.rejects(remove('../' + queued.id), { status: 404 })
+    const marker = join(source, 'task.json')
+    const original = await readFile(marker, 'utf8')
+    await writeFile(marker, JSON.stringify({ ...JSON.parse(original), sourceId: other.selectedId }))
+    await assert.rejects(remove(queued.id), { status: 409 })
+    await writeFile(marker, original)
+    const parked = join(dataDir, 'outside-tasks')
+    await rename(source, parked)
+    await symlink(parked, source, 'junction')
+    await assert.rejects(remove(queued.id), { status: 409 })
+    await unlink(source)
+    await rename(parked, source)
+    assert.equal(await readFile(marker, 'utf8'), original)
+
+    const deleted = await remove(queued.id)
+    assert.ok(!deleted.tasks.some(item => item.id === queued.id))
+    assert.ok(!deleted.savedLetters.some(item => item.id === queued.id))
+    await assert.rejects(lstat(source), { code: 'ENOENT' })
+    await assert.rejects(remove(queued.id), { status: 404 })
+    assert.equal(get(resumed.id).sessionId, 'session-new-1')
+    assert.equal(await readFile(await service.artifact(task.id, 'letter'), 'utf8'), revision)
+    const another = (await service.change('resume', { mode: 'quick' }, copy.id)).tasks[0]
+    assert.equal(another.archiveId, copy.id)
+    await waitFor(() => get(another.id).quick, 'completed')
+    assert.equal(exports, 2)
+    await remove(free.id)
+    assert.ok(!get(free.id))
+  })
   await service.change('stop')
 })

@@ -74,11 +74,12 @@ const prepared = await request('/api/prepare', { id: added.selectedId, consent: 
 assert.equal(prepared.verified.id, added.selectedId)
 assert.equal(prepared.sources[0].label, '合成账号')
 await request('/api/rank', { start, end })
-const rank = await watch(state => state.rank, '统计群聊发言失败')
-assert.ok(rank.groups.length > 0)
+const rank = await watch(state => state.rank, '统计会话发言失败')
+assert.deepEqual(rank.groups, fixture.expected)
+assert.equal(rank.groups.reduce((sum, item) => sum + item.count, 0), 175)
 assert.equal(rank.progress.checked, rank.progress.total)
 assert.ok(rank.progress.total >= 2)
-const groupIds = rank.groups.map(group => group.id)
+const groupIds = rank.groups.slice(0, 2).map(group => group.id)
 const submitted = await request('/api/export', { rankId: rank.id, groupIds })
 const id = submitted.tasks[0].id
 assert.match(await request('/tasks/' + id), /岁末来信/u)
@@ -86,7 +87,11 @@ const ready = await watch(state => state.tasks.find(task => task.id === id), '�
 assert.equal(ready.hasMaterials, true)
 if (process.env.YEAR_END_LETTER_SMOKE_DATA) {
   const taskDirectory = join(process.env.YEAR_END_LETTER_SMOKE_DATA, 'tasks', id)
-  assert.match(await readFile(join(taskDirectory, '聊天记录', '导出索引.txt'), 'utf8'), /岁末来信/u)
+  const index = await readFile(join(taskDirectory, '聊天记录', '导出索引.txt'), 'utf8')
+  assert.match(index, /岁末来信/u)
+  assert.match(index, /同行者\.txt · 范围内本人 75 条 · 导出 76 条/u)
+  assert.match(index, /测试群 1\.txt · 范围内本人 40 条 · 导出 41 条/u)
+  assert.doesNotMatch(index, /测试群 [234]|旁听群|未回复的朋友/u)
 }
 const taskLookup = state => state.tasks.find(task => task.id === id)
 const quickRequest = await request('/api/tasks/' + id + '/quick', {})
@@ -114,6 +119,23 @@ assert.match(markup, /<!DOCTYPE html>[\s\S]+<h1>岁末来信<\/h1>/u)
 assert.match(markup, /TsangerJinKai02/u, '成品应内嵌字体配置')
 assert.notEqual(quickHtml, markup, '快速模式和自由模式应分别保存')
 assert.equal(await request(quickPath), quickHtml, 'DSH 自由版不得覆盖快速版')
+// Only exercise deletion on a new task from this isolated synthetic profile.
+if (process.env.YEAR_END_LETTER_SMOKE_DATA && process.env.YEAR_END_LETTER_SMOKE_COOKIE) {
+  const resumed = await request('/api/tasks/' + id + '/resume', { mode: 'quick' })
+  const copy = resumed.tasks.find(item => item.archiveId === id && item.id !== id)
+  assert.ok(copy)
+  const duplicate = await watch(state => {
+    const entry = state.tasks.find(item => item.id === copy.id)
+    return entry.quick ?? entry
+  }, '从存档重新写信失败')
+  assert.ok(duplicate.hasLetter)
+  const remove = '/api/tasks/' + copy.id + '/delete'
+  await request(remove, {}, { denied: true })
+  const deleted = await request(remove, { confirm: true })
+  assert.ok(!deleted.tasks.some(item => item.id === copy.id))
+  await request('/letters/' + copy.id + '?mode=quick', undefined, { denied: true })
+  assert.equal(await request(quickPath), quickHtml)
+}
 const stopped = await request('/api/stop', {})
 assert.equal(stopped.running, false)
 assert.equal(stopped.verified, undefined)
@@ -135,7 +157,8 @@ await request('/api/rank', { start, end }, { denied: true })
 assert.equal((await request('/api/prepare', { id: added.selectedId, consent: true })).verified.id, added.selectedId)
 await request('/api/stop', {})
 
-console.log(JSON.stringify({ fixture: root, groups: rank.groups.length, shards: rank.progress.total, taskId: id,
+console.log(JSON.stringify({ fixture: root, groups: rank.groups.filter(item => item.kind === 'group').length,
+  conversations: rank.groups.length, selected: groupIds.length, shards: rank.progress.total, taskId: id,
   letter: new URL(base + '/letters/' + id, url).href, sessionId: completed.sessionId, opened: process.argv.includes('--open'),
   quickLetter: new URL(base + quickPath, url).href, consentRequired: true,
   separateLetters: true, letterReadableAfterStop: true, reauthorizationAfterRestart: true }))

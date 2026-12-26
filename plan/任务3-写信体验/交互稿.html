@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>岁末来信 · 交互稿</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: clamp(18px, 5vw, 64px);
+      background: radial-gradient(ellipse at 12% 0, #f2d6ac, transparent 63%), #d9c1a4;
+      color: #422c20;
+      font: 15px/1.7 "PingFang SC", "Microsoft YaHei UI", sans-serif;
+      --ink: #913c2d;
+      --script: "STKaiti", "KaiTi", "Songti SC", serif;
+    }
+    main {
+      max-width: 850px;
+      margin: auto;
+      padding: clamp(24px, 5vw, 54px);
+      background: #fffaf0;
+      border: 1px solid #e7cda8;
+      box-shadow: 0 14px 55px #60351924;
+    }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+    header small { color: var(--ink); letter-spacing: .14em; }
+    svg { width: 88px; flex-shrink: 0; transform: rotate(-9deg); }
+    h1, h2 { margin: 0; font-family: var(--script); line-height: 1.45; }
+    h1 { font-size: clamp(24px, 4vw, 34px); }
+    h2 { font-size: 21px; margin-bottom: 8px; }
+    h2 span { font: italic 16px Georgia, serif; color: var(--ink); margin-right: 16px; }
+    p { margin: 8px 0; color: #705548; }
+    aside { background: #f5ebda; margin: 24px 0; padding: 14px 20px; border-left: 3px solid #b78c61; }
+    aside p { margin: 0; font-size: 14px; }
+    pre { margin: 7px 0; overflow-x: auto; font: 14px/1.6 Consolas, monospace; }
+    section + section, footer { border-top: 1px solid #dfcdb4; padding-top: 20px; margin-top: 20px; }
+    nav { display: flex; flex-wrap: wrap; gap: 5px 26px; }
+    a { padding: 4px 0; text-decoration: none; color: var(--ink); }
+    a::after { content: " ↗"; color: #ae7750; }
+    a:hover { text-decoration: underline; text-underline-offset: 4px; }
+    a:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+    footer { color: #705548; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <small>岁末来信 · 交互稿</small>
+        <h1>从点亮书桌，到拆开一封信</h1>
+      </div>
+      <svg viewBox="0 0 100 80" fill="none" stroke="#97533b" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true">
+        <path d="M7 27 50 3l43 24v47H7Z" fill="#ebd5b0"/>
+        <path d="M19 38V12h62v26L50 57Z" fill="#fffdf6"/>
+        <path d="M29 22h42M29 30h34M29 38h20" stroke="#c7a479"/>
+        <path d="m7 27 43 29 43-29v47H7Z" fill="#f7e7cc"/>
+        <path d="m7 74 36-23m50 23L57 51"/>
+        <circle cx="50" cy="54" r="10" fill="#983b2b"/>
+        <path d="M50 60v-5q-7 0-6-6 6 0 6 6 0-6 6-6 1 6-6 6" stroke="#f9e1b7"/>
+      </svg>
+    </header>
+    <aside>
+      <p>在插件项目根目录依次运行这两条命令，保持终端打开。</p>
+      <pre><code>corepack pnpm build:web
+node test/flow-preview.mjs 3102</code></pre>
+      <p>等预览服务启动后，点下方任一场景，在新标签页里看看。</p>
+    </aside>
+    <section>
+      <h2><span>01</span>先见一面</h2>
+      <nav aria-label="开机和账号">
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=boot">点亮书桌</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=account">认出你的账号</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=multi">多个账号在线</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=inactive">还没登录微信</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=missing">找不到存储位置</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=unknown">暂时没认出账号</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=consent">确认本次读取</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=construction">其他平台 · 施工中</a>
+      </nav>
+    </section>
+    <section>
+      <h2><span>02</span>挑一段想回望的日子</h2>
+      <nav aria-label="选择材料">
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=blank">选择时间</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=compose">选择会话和写法</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=choices">调整会话</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=confirm">确认这次的材料</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=collect">收集材料</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=ready">材料已备好</a>
+      </nav>
+    </section>
+    <section>
+      <h2><span>03</span>一封信慢慢写成</h2>
+      <nav aria-label="写信和拆信">
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=quick">快速模式 · 阅读与摘记</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=merging">整理笔记</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=writing">正在写信</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=free">自由模式 · 交给 DSH</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=done">拆开来信</a>
+      </nav>
+    </section>
+    <section>
+      <h2><span>04</span>留在书架上的回忆</h2>
+      <nav aria-label="书架">
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=archive">材料存档</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=letters">历史来信</a>
+        <a target="_blank" rel="noreferrer" href="http://127.0.0.1:3102/?scene=tasks">全部记录</a>
+      </nav>
+    </section>
+    <footer>这里的账号、聊天和来信都是虚构的。打开本机文件夹、进入 DSH 对话等操作，请在正式插件里体验。</footer>
+  </main>
+</body>
+</html>

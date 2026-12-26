@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { createReadStream } from 'node:fs'
+import { constants, createReadStream } from 'node:fs'
 import { lstat, mkdir, open, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
 import type { LetterInput } from './contracts.js'
@@ -88,13 +88,29 @@ async function regularFile(directory: string, name: string): Promise<ChatFile> {
     if (errorCode(error) !== 'ENOENT') throw error
     throw new Error('聊天记录缺少导出文件，请重新导出')
   })
-  if (!info.isFile() || info.isSymbolicLink() || await realpath(path) !== path) {
+  if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || await realpath(path) !== path) {
     throw new Error('只读取本任务聊天记录目录内的普通 TXT 文件')
   }
   return { path, name, size: info.size, mtimeMs: info.mtimeMs, ino: info.ino }
 }
 
+async function openTranscript(file: ChatFile) {
+  const handle = await open(file.path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== file.size ||
+        stat.mtimeMs !== file.mtimeMs || stat.ino !== file.ino || await realpath(file.path) !== file.path) {
+      throw new Error('聊天 TXT 在读取中发生变化，请重试')
+    }
+    return handle
+  } catch (error) {
+    await handle.close()
+    throw error
+  }
+}
+
 async function listedExports(taskDirectory: string, signal: AbortSignal) {
+  if (!(await lstat(taskDirectory)).isDirectory()) throw new Error('聊天记录目录无效，请重新导出')
   const task = await realpath(taskDirectory)
   const directory = join(task, '聊天记录')
   const info = await lstat(directory)
@@ -102,8 +118,9 @@ async function listedExports(taskDirectory: string, signal: AbortSignal) {
     throw new Error('聊天记录目录无效，请重新导出')
   }
   const index = await regularFile(directory, indexName)
-  if (index.size > 2_000_000) throw new Error('导出索引过大，请减少群聊数量后重新导出')
-  const content = await readFile(index.path, { encoding: 'utf8', signal })
+  if (index.size > 2_000_000) throw new Error('材料清单过大，请减少会话数量后重新收集。')
+  const handle = await openTranscript(index)
+  const content = await handle.readFile({ encoding: 'utf8', signal }).finally(() => handle.close())
   const names = new Set<string>()
   for (const line of content.split(/\r?\n/u)) {
     const item = /^(.+\.txt) · (?:统计)?范围内本人 \d+ 条 · 导出 [1-9]\d* 条$/u.exec(line)
@@ -116,7 +133,32 @@ async function listedExports(taskDirectory: string, signal: AbortSignal) {
     if (file.size) files.push(file)
   }
   if (!files.length) throw new Error('本任务的导出索引中没有可读的聊天记录')
-  return { task, files }
+  return { task, files, content }
+}
+
+// Only copy the checked index and its listed transcripts, never a conversation
+// workspace, notes, model prompts or a previous letter.
+export async function copyArchivedMaterials(source: string, destination: string, signal: AbortSignal,
+  onProgress: (checked: number, total: number) => void) {
+  const { files, content } = await listedExports(source, signal)
+  signal.throwIfAborted()
+  if (!(await lstat(destination)).isDirectory()) throw new Error('写信任务目录无效')
+  const directory = join(await realpath(destination), '聊天记录')
+  await mkdir(directory, { mode: 0o700 })
+  onProgress(0, files.length)
+  for (const [index, file] of files.entries()) {
+    signal.throwIfAborted()
+    const handle = await openTranscript(file)
+    try {
+      await writeFile(join(directory, file.name), handle.createReadStream({ autoClose: false, signal }),
+        { signal, mode: 0o600, flag: 'wx' })
+    } finally {
+      await handle.close()
+    }
+    onProgress(index + 1, files.length)
+  }
+  // The index marks a complete, reusable copy even after an interruption.
+  await saveNote(join(directory, indexName), content, signal)
 }
 
 // Use byte offsets for large files. Break at newlines when possible, and at a UTF-8
@@ -205,12 +247,8 @@ async function loadBatch(ranges: readonly ChatRange[], signal: AbortSignal): Pro
   const parts: ChatPart[] = []
   for (const { file, offset, size, firstLine, lastLine, previousDate } of ranges) {
     signal.throwIfAborted()
-    const handle = await open(file.path, 'r')
+    const handle = await openTranscript(file)
     try {
-      const stat = await handle.stat()
-      if (!stat.isFile() || stat.size !== file.size || stat.mtimeMs !== file.mtimeMs || stat.ino !== file.ino) {
-        throw new Error('聊天 TXT 在读取中发生变化，请重试')
-      }
       const bytes = Buffer.alloc(size)
       let read = 0
       while (read < size) {
@@ -298,6 +336,25 @@ async function modelText(
   return text
 }
 
+// keep() flushes a full level only when another note arrives. At the end
+// the remaining levels are pooled, with singletons carried over unchanged.
+function countMerges(batches: number): number {
+  let remaining = 0
+  let merges = 0
+  while (batches > 0) {
+    const flushed = Math.floor((batches - 1) / noteGroupSize)
+    remaining += batches - flushed * noteGroupSize
+    merges += flushed
+    batches = flushed
+  }
+  while (remaining > noteGroupSize) {
+    const groups = Math.ceil(remaining / noteGroupSize)
+    merges += groups - (remaining % noteGroupSize === 1 ? 1 : 0)
+    remaining = groups
+  }
+  return merges
+}
+
 export async function generateLetter(ctx: DshModelContext, {
   directory, notesDirectory, recipient, dateRange, signal = new AbortController().signal, onProgress = () => {},
 }: LetterInput): Promise<string> {
@@ -313,7 +370,8 @@ export async function generateLetter(ctx: DshModelContext, {
   const context = { 对象: recipient, 资料日期: dateRange }
   const total = batches.length
   let checked = 0
-  onProgress({ stage: 'reading', checked, total })
+  const merges = countMerges(total)
+  let merged = 0
 
   async function noteText(stage: '摘记' | '合并', prompt: string, material: LetterMaterial) {
     const input = { ...context, ...material }
@@ -333,7 +391,9 @@ export async function generateLetter(ctx: DshModelContext, {
   // Reduce consecutive groups in place so the final prompt stays bounded even for a full year.
   const notes: Note[][] = []
   async function merge(group: readonly Note[]): Promise<Note> {
+    onProgress({ stage: 'merging', checked: merged, total: merges })
     const text = await noteText('合并', mergeInstruction, { 摘记: group.map(note => note.text) })
+    onProgress({ stage: 'merging', checked: ++merged, total: merges })
     return { firstBatch: group[0].firstBatch, text }
   }
   async function keep(note: Note, level = 0): Promise<void> {
@@ -347,6 +407,7 @@ export async function generateLetter(ctx: DshModelContext, {
   }
   for (let at = 0; at < total; at += parallelReads) {
     signal.throwIfAborted()
+    onProgress({ stage: 'reading', checked, total })
     const wave = batches.slice(at, at + parallelReads)
     const outcomes = await Promise.allSettled(wave.map(async (batch, index) => {
       const parts = await loadBatch(batch, signal)

@@ -29,6 +29,7 @@ export interface AnnualBounds {
 export interface RankGroup {
   id: string
   name: string
+  kind: 'private' | 'group'
   count: number
 }
 
@@ -48,7 +49,7 @@ export interface ExportProgress {
 }
 
 export interface LetterProgress {
-  stage: 'reading' | 'writing' | 'rendering'
+  stage: 'reading' | 'merging' | 'writing' | 'rendering'
   checked: number
   total: number
 }
@@ -63,8 +64,9 @@ export interface LetterInput {
 }
 
 export interface LetterConversation {
+  available?(): boolean
   create(directory: string): Promise<string>
-  send(sessionId: string, requestId: string, prompt: string): Promise<void>
+  send(sessionId: string, requestId: string, prompt: string, signal?: AbortSignal): Promise<void>
 }
 
 export interface RankJob {
@@ -88,6 +90,9 @@ export interface QuickLetterSummary {
 export interface TaskSummary {
   id: string
   title: string
+  mode?: 'quick' | 'free'
+  archiveId?: string
+  groupCount?: number
   status: 'exporting' | 'ready' | 'writing' | 'submitted' | 'completed' | 'failed' | 'cancelled'
   stage?: ExportProgress['stage'] | LetterProgress['stage']
   progress?: { checked: number; total?: number }
@@ -107,6 +112,7 @@ export interface Task extends TaskSummary {
 export interface LetterState {
   running: boolean
   startSupported: boolean
+  accountStatus?: 'inactive' | 'missing' | 'unknown' | 'active'
   sources: AccountSummary[]
   selectedId?: string
   verified?: Pick<AccountSummary, 'id' | 'label'>
@@ -115,6 +121,7 @@ export interface LetterState {
   tasks: TaskSummary[]
   savedLetters: TaskSummary[]
   quickAvailable?: boolean
+  handoffAvailable: boolean
   hasFont?: boolean
   prepareFileRequired?: true
   /** Safe explanation shown when automatic key retrieval needs the manual manifest fallback. */

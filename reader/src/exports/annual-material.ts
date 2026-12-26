@@ -149,8 +149,8 @@ function transcriptFile(reader: Pick<Reader, 'contacts'>, session: Session, boun
     if (!(error instanceof ReaderError)) throw error
   }
   const scope = `${chinaTime.format(bounds.start)} 至 ${chinaTime.format(bounds.end - 1)}`
-  const title = line(session.name.trim() === session.id ? '' : session.name) || (group ? '未命名群聊' : '未命名单聊')
-  const header = `会话 · ${group ? '群聊' : '单聊'} · ${title}\n本人：${ownerName}\n筛选范围（北京时间）：${scope}\n\n`
+  const title = line(session.name.trim() === session.id ? '' : session.name) || (group ? '未命名群聊' : '未命名对话')
+  const header = `会话 · ${group ? '群聊' : '对话'} · ${title}\n本人：${ownerName}\n筛选范围（北京时间）：${scope}\n\n`
   let lastDay = previous ? chinaTime.format(timestamp(previous) * 1000).slice(0, 10) : ''
   return {
     header,

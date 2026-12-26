@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, normalize } from 'node:path'
-import { prepareAutomaticReading, type AutomaticReadingResult } from '../reader/dist/accounts/automatic-keys.js'
+import type { AutomaticReadingResult } from '../reader/dist/accounts/automatic-keys.js'
+import type { DesktopAccounts } from './desktop-accounts.js'
 import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
 import { fallbackLetterFont, importLetterFont, letterFontFile } from './letter-font.js'
 import { renderLetter } from './letter-html.js'
+import { copyArchivedMaterials } from './model.js'
 import { discoverSources, discoverSourcesAt } from './local-sources.js'
 import type {
   AccountProfile, AnnualBounds, ExportProgress, LetterConversation, LetterInput, LetterState, QuickLetterSummary, RankGroup,
@@ -170,7 +172,7 @@ function readQuickLetter(value: unknown): QuickLetterSummary | undefined {
   if (status !== 'writing' && status !== 'completed' && status !== 'failed' && status !== 'cancelled') return
   return {
     status, hasLetter: false,
-    stage: stage === 'reading' || stage === 'writing' || stage === 'rendering' ? stage : undefined,
+    stage: stage === 'reading' || stage === 'merging' || stage === 'writing' || stage === 'rendering' ? stage : undefined,
     error: typeof error === 'string' ? error : undefined,
   }
 }
@@ -182,6 +184,10 @@ function readTask(value: unknown, id: string): Task | undefined {
   const handoff = value.handoff
   return {
     id, sourceId: value.sourceId, status, createdAt: value.createdAt,
+    mode: value.mode === 'quick' || value.mode === 'free' ? value.mode : undefined,
+    archiveId: isId(value.archiveId) && value.archiveId !== id ? value.archiveId : undefined,
+    groupCount: typeof value.groupCount === 'number' && Number.isSafeInteger(value.groupCount) && value.groupCount > 0
+      ? value.groupCount : undefined,
     title: typeof value.title === 'string' ? value.title : '岁末来信',
     error: typeof value.error === 'string' ? value.error : undefined,
     hasMaterials: false,
@@ -210,6 +216,7 @@ type AutomaticKeys = (source: ReadSource, signal: AbortSignal) => Promise<Automa
 interface ServiceOptions {
   dataDir: string
   startSupported?: boolean
+  detectAccounts?: (sources: StoredSource[]) => Promise<DesktopAccounts>
   conversation?: LetterConversation
   quickWriter?: { available(): boolean; write(input: LetterInput): Promise<string> }
   backend?: Backend
@@ -227,6 +234,8 @@ interface ActiveTask {
 export class LetterService {
   #root: string
   readonly #startSupported: boolean
+  readonly #detectAccounts: ServiceOptions['detectAccounts']
+  #desktop?: DesktopAccounts
   #conversation: ServiceOptions['conversation']
   #quickWriter: ServiceOptions['quickWriter']
   #hasFont = false
@@ -250,16 +259,18 @@ export class LetterService {
   #mutations: Promise<unknown> = Promise.resolve()
 
   constructor({
-    dataDir, startSupported = true, conversation, quickWriter, backend = data, discover = discoverSources, automaticKeys,
+    dataDir, startSupported = true, detectAccounts, conversation, quickWriter, backend = data, discover = discoverSources, automaticKeys,
   }: ServiceOptions) {
     if (!isAbsolute(dataDir)) throw new Error('岁末来信数据目录须为绝对路径')
     this.#root = dataDir
     this.#startSupported = startSupported
+    this.#detectAccounts = detectAccounts
     this.#conversation = conversation
     this.#quickWriter = quickWriter
     this.#backend = backend
     this.#discover = discover
-    this.#automaticKeys = automaticKeys ?? ((source, signal) => prepareAutomaticReading(source, dataDir, signal))
+    // A stopped session must not leave a reusable credential cache on disk.
+    this.#automaticKeys = automaticKeys ?? (async () => ({ state: 'none' }))
   }
 
   #folder(id: string): string { return join(this.#root, 'tasks', id) }
@@ -278,9 +289,37 @@ export class LetterService {
     if (!this.#running) fail(409, '请先启动岁末来信')
   }
 
-  #accounts() {
+  #candidates() {
     const configured = new Set(this.#sources.map(source => sourcePathKey(source.databasePath)))
     return [...this.#sources, ...this.#discovered.filter(source => !configured.has(sourcePathKey(source.databasePath)))]
+  }
+
+  #accounts() {
+    const active = this.#desktop
+    return active ? this.#candidates().filter(source => active.ids.includes(source.id)) : this.#candidates()
+  }
+
+  async #detect(rescan = false) {
+    if (rescan) this.#discovered = await this.#discover()
+    if (!this.#detectAccounts) return
+    const unique = new Map<string, StoredSource>()
+    for (const source of this.#candidates()) {
+      const key = sourcePathKey(source.databasePath)
+      if (!unique.has(key) || source.id === this.#verified?.id) unique.set(key, source)
+    }
+    this.#desktop = await this.#detectAccounts([...unique.values()]).catch(() => ({ status: 'unknown' as const, ids: [] }))
+    const ids = this.#desktop.ids
+    if (this.#verified && !ids.includes(this.#verified.id)) this.#clearPreparation()
+    this.#selected = this.#verified?.id ?? (ids.length === 1 ? ids[0] : undefined)
+  }
+
+  async #confirmActive(id: unknown) {
+    if (!this.#detectAccounts) return
+    this.#idle()
+    await this.#detect()
+    if (typeof id !== 'string' || !this.#desktop?.ids.includes(id)) {
+      fail(409, '暂时无法确认这个账号还在使用，请检查电脑微信后重新检测。')
+    }
   }
 
   async #loadProfiles() {
@@ -334,22 +373,24 @@ export class LetterService {
     const verified = this.#verified
     const sorted = [...this.#tasks.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     const tasks = sorted.filter(task => task.sourceId === verified?.id)
-      .map(({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt, handoff, quick }): TaskSummary =>
-        ({ id, title, status: hasLetter ? 'completed' : status, stage, progress, error, hasMaterials, hasLetter, createdAt, quick,
+      .map(({ id, title, mode, archiveId, groupCount, status, stage, progress, error, hasMaterials, hasLetter, createdAt, handoff, quick }): TaskSummary =>
+        ({ id, title, mode, archiveId, groupCount, status: hasLetter ? 'completed' : status, stage, progress, error, hasMaterials, hasLetter, createdAt, quick,
           sessionId: handoff?.accepted ? handoff.sessionId : undefined }))
     const savedLetters = sorted.filter(task => task.hasLetter || task.quick?.hasLetter)
-      .map(({ id, title, createdAt, hasLetter, handoff, quick }): TaskSummary =>
-      ({ id, title, status: 'completed', hasLetter, hasMaterials: false, createdAt, quick,
+      .map(({ id, title, mode, archiveId, groupCount, createdAt, hasLetter, handoff, quick }): TaskSummary =>
+      ({ id, title, mode, archiveId, groupCount, status: 'completed', hasLetter, hasMaterials: false, createdAt, quick,
         sessionId: handoff?.accepted ? handoff.sessionId : undefined }))
     return {
       running: this.#running,
       startSupported: this.#startSupported,
+      accountStatus: this.#desktop?.status,
       sources: this.#running ? this.#accounts().map(({ id, account, label }) => ({
         id, account, label, ...this.#profiles.get(id),
       })) : [],
       selectedId: this.#selected, verified, validating: this.#validating, prepareNotice: this.#prepareNotice,
       rank: this.#rank, tasks, savedLetters, hasFont: this.#hasFont,
       quickAvailable: this.#quickWriter?.available() ?? false,
+      handoffAvailable: this.#conversation?.available?.() ?? !!this.#conversation,
     }
   }
 
@@ -418,6 +459,7 @@ export class LetterService {
     if (!Array.isArray(sources)) fail(422, '本机账号配置格式无效')
     this.#sources = sources.map(readStoredSource).filter(source => source !== undefined)
     this.#discovered = await this.#discover()
+    await this.#detect()
     await this.#loadProfiles()
     await this.loadHistory(true)
     this.#running = true
@@ -430,6 +472,7 @@ export class LetterService {
       await active.done
     }
     this.#running = false
+    this.#desktop = undefined
     this.#clearPreparation()
     this.#selected = undefined
     await this.#profileWrites
@@ -457,7 +500,7 @@ export class LetterService {
     const location = requiredText(input.location, 4096, '微信位置')
     if (!isAbsolute(location)) fail(422, '请选择本机微信的绝对路径')
     const detected = await discoverSourcesAt(location)
-    if (!detected.length) fail(404, '该位置未找到支持的微信消息库。请选择微信设置中的文件管理目录，或手动添加资料。')
+    if (!detected.length) fail(404, '这个文件夹里没有找到微信记录。请再核对一下「设置 → 账号与存储 → 存储位置」里的路径。')
 
     const known = new Set(this.#sources.map(source => sourcePathKey(source.databasePath)))
     const additions: StoredSource[] = []
@@ -613,35 +656,97 @@ export class LetterService {
       rank.status = 'completed'
     }, (error, cancelled) => {
       rank.status = cancelled ? 'cancelled' : 'failed'
-      if (!cancelled) rank.error = message(error, '统计群聊发言失败')
+      if (!cancelled) rank.error = message(error, '统计会话发言失败')
     })
   }
 
   async #export(input: Record<string, unknown>): Promise<void> {
     this.#idle()
+    const mode = input.mode
+    if (mode !== undefined && mode !== 'quick' && mode !== 'free') fail(422, '请选择有效的写信模式')
     const source = this.#source()
     const rank = this.#rank
-    if (!rank || rank.status !== 'completed' || rank.id !== input.rankId) fail(409, '请重新统计当前账号的群聊')
-    if (!Array.isArray(input.groupIds) || input.groupIds.length < 1) fail(422, '请至少选择一个群聊')
+    if (!rank || rank.status !== 'completed' || rank.id !== input.rankId) fail(409, '请重新统计当前账号的会话')
+    if (!Array.isArray(input.groupIds) || input.groupIds.length < 1) fail(422, '请至少选择一个会话')
     const selected = new Set<unknown>(input.groupIds)
     const groups = rank.groups.filter(group => selected.has(group.id))
-    if (groups.length !== selected.size) fail(422, '所选群聊不属于本次统计')
-    const task: Task = { id: randomUUID(), sourceId: source.id, title: rank.start + ' 至 ' + rank.end,
+    if (groups.length !== selected.size) fail(422, '所选会话不属于本次统计')
+    await this.#queueLetter({
+      sourceId: source.id, title: rank.start + ' 至 ' + rank.end, groupCount: groups.length, mode,
+    }, (directory, options) => this.#backend.exportGroups(source, dateBounds(rank.start, rank.end), groups,
+      join(directory, MATERIALS), options))
+  }
+
+  async #resume(id: unknown, input: Record<string, unknown>) {
+    this.#idle()
+    const mode = input.mode
+    if (mode !== 'quick' && mode !== 'free') fail(422, '请选择有效的写信模式')
+    const source = this.#task(id)
+    // Each resumed task owns its own materials, even after the original has been deleted.
+    const archiveId = source.archiveId && this.#tasks.get(source.archiveId)?.sourceId === source.sourceId
+      ? source.archiveId : source.id
+    const archive = await this.#materialDirectory(source)
+    await this.#queueLetter({
+      sourceId: source.sourceId, title: source.title, archiveId, groupCount: source.groupCount, mode,
+    }, (directory, { signal, onProgress }) => copyArchivedMaterials(archive, directory, signal,
+      (checked, total) => onProgress({ stage: 'planning', checked, total })))
+  }
+
+  async #deleteArchive(id: unknown, input: Record<string, unknown>) {
+    this.#idle()
+    const task = this.#task(id)
+    if (input.confirm !== true || Object.keys(input).length !== 1) fail(422, '请确认要删除这份存档。')
+    if (!task.hasMaterials) fail(409, '这次任务没有可删除的材料存档。')
+
+    // Resolve only a server-owned UUID. Check each parent before opening its children.
+    const directory = this.#folder(task.id)
+    const unsafe = '存档文件夹或任务记录已变更，未删除任何文件。'
+    for (const path of [this.#root, join(this.#root, 'tasks'), directory, join(directory, MATERIALS)]) {
+      if (!(await lstat(path).catch(() => undefined))?.isDirectory()) fail(409, unsafe)
+    }
+    const marker = join(directory, 'task.json')
+    if (!await fileExists(marker) || !await fileExists(join(directory, MATERIALS, '导出索引.txt'))) fail(409, unsafe)
+    const stored = readTask(await readJson(marker, undefined).catch(() => undefined), task.id)
+    if (!stored || stored.sourceId !== task.sourceId || stored.createdAt !== task.createdAt) fail(409, unsafe)
+    const target = join(await realpath(this.#root), 'tasks', task.id)
+    if (await realpath(directory) !== target) fail(409, unsafe)
+    await rm(target, { recursive: true })
+    this.#tasks.delete(task.id)
+  }
+
+  async #queueLetter(details: Pick<Task, 'mode' | 'title' | 'sourceId' | 'archiveId' | 'groupCount'>,
+    prepare: (directory: string, options: WorkOptions<ExportProgress>) => Promise<unknown>) {
+    const task: Task = { ...details, id: randomUUID(),
       status: 'exporting', stage: 'planning', createdAt: new Date().toISOString(), hasMaterials: false, hasLetter: false }
     const directory = this.#folder(task.id)
     await mkdir(directory, { mode: 0o700 })
     await this.#saveTask(task)
     this.#tasks.set(task.id, task)
     this.#launch('export', task.id, async signal => {
-      await this.#backend.exportGroups(source, dateBounds(rank.start, rank.end), groups, join(directory, MATERIALS), {
+      signal.throwIfAborted()
+      await prepare(directory, {
         signal,
         onProgress: snapshot => {
           task.stage = snapshot.stage
           task.progress = { checked: snapshot.checked, total: snapshot.total }
         },
       })
-      await this.#transition(task, { hasMaterials: true, status: 'ready', stage: undefined, progress: undefined })
-    }, (error, cancelled) => this.#failed(task, error, cancelled, '导出 TXT 失败'))
+      // Keep the same job and cancellation signal across the handoff. Publish
+      // the material and the next active phase together so polling never stops early.
+      const ready = { hasMaterials: true, stage: undefined, progress: undefined }
+      if (task.mode === 'quick') {
+        await this.#transition(task, { ...ready, status: 'ready', quick: this.#pendingQuick() })
+        await this.#runQuick(task, signal)
+      } else if (task.mode === 'free') {
+        await this.#transition(task, { ...ready, status: 'writing' })
+        await this.#submitHandoff(task, signal)
+      } else {
+        await this.#transition(task, { ...ready, status: 'ready' })
+      }
+    }, (error, cancelled) => task.quick?.status === 'writing'
+      ? this.#quickFailed(task, error, cancelled)
+      : this.#failed(task, error, cancelled, task.hasMaterials ? '没能把材料交给 DSH。材料已保存，可以再试一次。'
+        : task.archiveId ? '没能打开这份存档，请检查原来的材料是否还在。' : '这次没能收集好材料，请再试一次。'))
   }
 
   async #failed(task: Task, error: unknown, cancelled: boolean, fallback: string): Promise<void> {
@@ -652,10 +757,10 @@ export class LetterService {
   }
 
   async #materialDirectory(task: Task): Promise<string> {
-    if (!task.hasMaterials) fail(409, '请先完成 TXT 导出')
+    if (!task.hasMaterials) fail(409, '请先完成材料收集')
     const directory = this.#folder(task.id)
     if (!(await lstat(directory).catch(() => undefined))?.isDirectory() ||
-        !await fileExists(join(directory, MATERIALS, '导出索引.txt'))) fail(409, '找不到本次 TXT 索引，请重新导出')
+        !await fileExists(join(directory, MATERIALS, '导出索引.txt'))) fail(409, '找不到这次的材料清单，请重新收集。')
     return directory
   }
 
@@ -664,43 +769,64 @@ export class LetterService {
     return this.#hasFont && await fileExists(path) ? readFile(path, 'utf8') : fallbackLetterFont
   }
 
+  #pendingQuick(): QuickLetterSummary {
+    return { status: 'writing', stage: 'reading', hasLetter: false }
+  }
+
   async #writeQuick(id: unknown): Promise<void> {
     const task = this.#task(id)
     if (task.quick?.status === 'writing') return
     if (task.quick?.hasLetter && await this.#letterPath(task, 'quick')) return
     this.#idle()
+    if (!task.hasMaterials) fail(409, '请先完成材料收集')
+    if (!this.#quickWriter?.available()) fail(503, '当前 DSH 无法使用快速模式，请检查 DSH 模型配置')
+    await this.#transition(task, { quick: this.#pendingQuick() })
+    this.#launch('quick', task.id, signal => this.#runQuick(task, signal),
+      (error, cancelled) => this.#quickFailed(task, error, cancelled))
+  }
+
+  async #runQuick(task: Task, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    const pending = task.quick
+    if (pending?.status !== 'writing') fail(409, '请先启动快速模式')
     const writer = this.#quickWriter
     if (!writer?.available()) fail(503, '当前 DSH 无法使用快速模式，请检查 DSH 模型配置')
     const directory = await this.#materialDirectory(task)
     const output = join(directory, QUICK)
     const recipient = this.#verified?.label
-    const pending: QuickLetterSummary = { status: 'writing', stage: 'reading', hasLetter: false }
-    await this.#transition(task, { quick: pending })
-    this.#launch('quick', task.id, async signal => {
-      await mkdir(output, { recursive: true, mode: 0o700 })
-      if (!(await lstat(output)).isDirectory()) fail(409, '快速版目录不可写')
-      const markdown = await writer.write({ directory, notesDirectory: join(output, '阅读笔记'), recipient,
-        dateRange: task.title, signal, onProgress: ({ stage, checked, total }) => {
-          if (!signal.aborted) { pending.stage = stage; pending.progress = { checked, total } }
-        } })
-      signal.throwIfAborted()
-      pending.stage = 'rendering'
-      pending.progress = undefined
-      const fontCss = await this.#font()
-      const html = renderLetter(markdown, { fontCss, dateRange: task.title })
-      signal.throwIfAborted()
-      await save(join(output, LETTER), html)
-      await this.#transition(task, { quick: { status: 'completed', hasLetter: true } })
-    }, (error, cancelled) => this.#transition(task, { quick: {
-      status: cancelled ? 'cancelled' : 'failed', stage: pending.stage, hasLetter: false,
+    await mkdir(output, { recursive: true, mode: 0o700 })
+    if (!(await lstat(output)).isDirectory()) fail(409, '快速版目录不可写')
+    signal.throwIfAborted()
+    const markdown = await writer.write({ directory, notesDirectory: join(output, '阅读笔记'), recipient,
+      dateRange: task.title, signal, onProgress: ({ stage, checked, total }) => {
+        if (!signal.aborted) { pending.stage = stage; pending.progress = { checked, total } }
+      } })
+    signal.throwIfAborted()
+    pending.stage = 'rendering'
+    pending.progress = undefined
+    const fontCss = await this.#font()
+    const html = renderLetter(markdown, { fontCss, dateRange: task.title })
+    signal.throwIfAborted()
+    await save(join(output, LETTER), html)
+    await this.#transition(task, { quick: { status: 'completed', hasLetter: true } })
+  }
+
+  async #quickFailed(task: Task, error: unknown, cancelled: boolean) {
+    await this.#transition(task, { quick: {
+      status: cancelled ? 'cancelled' : 'failed', stage: task.quick?.stage, hasLetter: false,
       error: cancelled ? undefined : message(error, '快速模式未完成，可以重试'),
-    } }))
+    } })
   }
 
   async #handoff(id: unknown): Promise<void> {
     const task = this.#task(id)
     if (task.handoff?.accepted) return
     this.#idle()
+    await this.#submitHandoff(task)
+  }
+
+  async #submitHandoff(task: Task, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted()
     const conversation = this.#conversation
     if (!conversation) fail(503, '当前 DSH 无法创建写信对话')
     const directory = await this.#materialDirectory(task)
@@ -712,13 +838,16 @@ export class LetterService {
       const prompt = `收信人：${JSON.stringify(label)}\n资料时间：${JSON.stringify(task.title)}\n\n${instructions.trimEnd()}\n`
       await save(join(directory, letterFontFile), await this.#font())
       await save(promptPath, prompt)
+      signal?.throwIfAborted()
       const sessionId = await conversation.create(directory)
       if (!isSessionId(sessionId)) fail(502, 'DSH 未返回有效的写信对话')
       handoff = { sessionId, requestId: randomUUID(), accepted: false }
       // Persist the request identity before sending so a lost reply can be retried in the same conversation.
       await this.#transition(task, { handoff })
     }
-    await conversation.send(handoff.sessionId, handoff.requestId, await readFile(promptPath, 'utf8'))
+    const prompt = await readFile(promptPath, 'utf8')
+    signal?.throwIfAborted()
+    await conversation.send(handoff.sessionId, handoff.requestId, prompt, signal)
     await this.#transition(task, { handoff: { ...handoff, accepted: true }, status: 'submitted',
       stage: undefined, progress: undefined, error: undefined })
   }
@@ -756,11 +885,28 @@ export class LetterService {
       else if (action === 'stop') await this.#stop()
       else {
         this.#session()
-        if (action === 'sources') await this.#addSource(input)
-        else if (action === 'discover') await this.#discoverAt(input)
-        else if (action === 'prepare' || action === 'verify') return this.#prepare(input)
-        else if (action === 'rank') this.#rankGroups(input)
-        else if (action === 'export') await this.#export(input)
+        if (action === 'detect') {
+          this.#idle()
+          await this.#detect(true)
+          // DSH may remount the panel when switching conversations. Keep a
+          // matching sole account in this session. #detect clears stale ones.
+          if (this.#desktop && this.#desktop.ids.length > 1) {
+            this.#clearPreparation()
+            this.#selected = undefined
+          }
+        } else if (action === 'sources' || action === 'discover') {
+          if (action === 'sources') await this.#addSource(input)
+          else await this.#discoverAt(input)
+          await this.#detect()
+        } else if (action === 'prepare' || action === 'verify') {
+          await this.#confirmActive(input.id)
+          return this.#prepare(input)
+        } else if (action === 'rank' || action === 'export') {
+          await this.#confirmActive(this.#verified?.id)
+          if (action === 'rank') this.#rankGroups(input)
+          else await this.#export(input)
+        } else if (action === 'resume') await this.#resume(id, input)
+        else if (action === 'delete') await this.#deleteArchive(id, input)
         else if (action === 'quick') await this.#writeQuick(id)
         else if (action === 'handoff') await this.#handoff(id)
         else if (action === 'font') await this.#saveFont(input.text)

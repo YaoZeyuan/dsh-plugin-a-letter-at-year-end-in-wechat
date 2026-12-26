@@ -97,7 +97,7 @@ async function readPanelBody(request: IncomingMessage, type: string, limit: numb
 const PanelInput = createParamDecorator(async (_: unknown, context: ExecutionContext): Promise<Input> => {
   const request = context.switchToHttp().getRequest<IncomingMessage & { params?: { id?: string } }>()
   if (request.params?.id !== undefined) pathId(request.params.id)
-  const text = await readPanelBody(request, 'application/json', 1024 * 1024, '所选群聊过多')
+  const text = await readPanelBody(request, 'application/json', 1024 * 1024, '所选会话过多')
   try {
     const value: unknown = JSON.parse(text)
     if (isRecord(value)) return value
@@ -219,6 +219,24 @@ class LetterTaskController {
   @HttpCode(200)
   stop(@PanelInput() input: Input): Promise<LetterState> {
     return this.change('stop', input)
+  }
+
+  @Post('detect')
+  @HttpCode(200)
+  detect(@PanelInput() input: Input): Promise<LetterState> {
+    return this.change('detect', input)
+  }
+
+  @Post('tasks/:id/resume')
+  @HttpCode(200)
+  resume(@Param('id') id: string, @PanelInput() input: Input): Promise<LetterState> {
+    return this.change('resume', input, id)
+  }
+
+  @Post('tasks/:id/delete')
+  @HttpCode(200)
+  deleteArchive(@Param('id') id: string, @PanelInput() input: Input): Promise<LetterState> {
+    return this.change('delete', input, id)
   }
 
   @Post('sources')

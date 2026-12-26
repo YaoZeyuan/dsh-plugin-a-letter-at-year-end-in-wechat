@@ -1,4 +1,4 @@
-import type { LetterState, RankJob, Source, TaskSummary } from '../../src/contracts.js'
+import type { LetterState, RankJob, TaskSummary } from '../../src/contracts.js'
 
 export const ROOT = import.meta.env.BASE_URL.replace(/\/$/, '')
 
@@ -11,13 +11,13 @@ export type TaskAction = 'quick' | 'handoff' | 'cancel' | 'folder'
 export const MAX_REQUEST_BYTES = 1024 * 1024
 
 export type Command =
-  | { kind: 'start' | 'stop' }
-  | { kind: 'sources'; input: Source }
+  | { kind: 'delete'; id: string; input: { confirm: true } }
+  | { kind: 'start' | 'stop' | 'detect' }
   | { kind: 'discover'; input: { location: string } }
   | { kind: 'prepare'; input: { id: string; consent: true; manifestText?: string } }
   | { kind: 'rank'; input: Dates }
-  | { kind: 'export'; input: { rankId: string; groupIds: string[] } }
-  | { kind: 'font'; file: File }
+  | { kind: 'export'; input: { rankId: string; groupIds: string[]; mode?: 'quick' | 'free' } }
+  | { kind: 'resume'; id: string; input: { mode: 'quick' | 'free' } }
   | { kind: 'task'; id: string; action: TaskAction }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -64,15 +64,8 @@ export function getState(signal: AbortSignal) {
 }
 
 export function postCommand(command: Command, signal: AbortSignal) {
-  if (command.kind === 'font') {
-    return request('/font', {
-      method: 'POST',
-      headers: { 'Content-Type': 'text/plain', 'X-Year-End-Letter': '1' },
-      body: command.file,
-      signal,
-    })
-  }
   let path = '/' + command.kind
+  if (command.kind === 'resume' || command.kind === 'delete') path = '/tasks/' + encodeURIComponent(command.id) + '/' + command.kind
   if (command.kind === 'task') path = '/tasks/' + encodeURIComponent(command.id) + '/' + command.action
   if (command.kind === 'discover') path = '/sources/discover'
   const body = JSON.stringify('input' in command ? command.input : {})

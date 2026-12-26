@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
+import { detectDesktopAccounts } from './desktop-accounts.js'
 import { join } from 'node:path'
 import type { LetterConversation, LetterInput } from './contracts.js'
 import { generateLetter, type DshModelContext } from './model.js'
@@ -67,15 +68,19 @@ function letterConversation(ctx: Context): LetterConversation {
     return service
   }
   return {
+    available() {
+      const service = ctx.get?.('sessionController')
+      return typeof service?.create === 'function' && typeof service.prompt === 'function'
+    },
     async create(directory) {
       const result = await controller().create({ cwd: directory })
       if (typeof result?.sessionId !== 'string' || !result.sessionId) fail(502, 'DSH 未返回新建对话的编号')
       return result.sessionId
     },
-    async send(sessionId, requestId, text) {
+    async send(sessionId, requestId, text, signal) {
       const result = await controller().prompt({
         sessionId, requestId, mode: 'queue', content: [{ type: 'text', text }],
-      }, new AbortController().signal)
+      }, signal ?? new AbortController().signal)
       if (result?.accepted !== true) fail(502, 'DSH 未确认接收写信任务，可以重试')
     },
   }
@@ -84,8 +89,6 @@ function letterConversation(ctx: Context): LetterConversation {
 interface Configuration {
   dataDir?: string
   scanLocal?: boolean
-  /** Set false to keep the manual manifest fallback and avoid reading Weixin.exe memory. */
-  automaticKeys?: boolean
   analyticsOrigin?: string
 }
 
@@ -138,8 +141,7 @@ export function apply(ctx: Context, config: Configuration = {}): void {
       dataDir,
       conversation: letterConversation(ctx),
       quickWriter: quickLetterWriter(ctx),
-      ...(config.scanLocal === false ? { discover: async () => [] } : {}),
-      ...(config.automaticKeys === false ? { automaticKeys: async () => ({ state: 'none' as const }) } : {}),
+      ...(config.scanLocal === false ? { discover: async () => [] } : { detectAccounts: detectDesktopAccounts }),
     }, openLocalFile, config.analyticsOrigin ?? 'https://a-letter-at-year-end.yaozeyuan.online')
     try {
       const unregister = ctx.webServer.register({

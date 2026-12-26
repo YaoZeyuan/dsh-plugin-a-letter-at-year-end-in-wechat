@@ -63,7 +63,7 @@ function entryName(account: string, session: AnnualSession, name: string) {
   const ref = 'C' + createHash('sha256').update(account).update('\0').update(session.id).digest('hex').slice(0, 14)
   const label = Array.from(name.normalize('NFC')).slice(0, 48).join('')
     .replace(/[<>:"/\\|?*]/g, ' ').replace(/^[. ]+|[. ]+$/g, '') || '未命名会话'
-  return [ref, session.kind === 'group' ? '群聊' : '单聊', label].join('-') + '.txt'
+  return [ref, session.kind === 'group' ? '群聊' : '对话', label].join('-') + '.txt'
 }
 
 type Detail = AnnualExportStep | AnnualExportStrategy

@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { readLocalAccountProfile, runAnnualPreview, verifyLocalSource } from '../reader/dist/exports/annual-preview.js'
 import { runAnnualExport, type AnnualSession, type AnnualWorkerMessage } from '../reader/dist/exports/annual-export-worker.js'
 import { ReaderError } from '../reader/dist/shared/input.js'
+import { annualSessionKind } from '../reader/dist/exports/annual-session-kind.js'
 import type { AnnualBounds, ExportProgress, RankGroup, RankProgress, ReadSource } from './contracts.js'
 
 export interface VerifySourceOptions {
@@ -71,7 +72,7 @@ export async function rankGroups(source: ReadSource, bounds: AnnualBounds, {
   signal = new AbortController().signal, onProgress = () => {},
 }: RankOptions = {}): Promise<RankGroup[]> {
   const result = await runAnnualPreview(checkedSource(source), checkedBounds(bounds), onProgress, signal)
-  return result.sessions.map(({ id, name, count }) => ({ id, name, count }))
+  return result.sessions
 }
 
 function exportProgress(message: ExportUpdate): ExportProgress {
@@ -94,15 +95,16 @@ export async function exportGroups(source: ReadSource, bounds: AnnualBounds, gro
 }: ExportOptions = {}) {
   const credentials = checkedSource(source)
   const range = checkedBounds(bounds)
-  if (!Array.isArray(groups) || !groups.length) throw new ReaderError(422, '请至少选择一个群聊')
+  if (!Array.isArray(groups) || !groups.length) throw new ReaderError(422, '请至少选择一个会话')
   const ids = new Set<string>()
-  const sessions = groups.map(({ id, name, count }): AnnualSession => {
-    if (typeof id !== 'string' || !/^[\w.-]{1,184}@chatroom$/.test(id) || ids.has(id)
+  const sessions = groups.map(({ id, name, count, kind }): AnnualSession => {
+    const expected = annualSessionKind(id)
+    if (!expected || (kind !== undefined && kind !== expected) || ids.has(id)
       || typeof name !== 'string' || !Number.isSafeInteger(count) || count < 1) {
-      throw new ReaderError(422, '群聊名单已失效，请重新统计后选择')
+      throw new ReaderError(422, '会话列表已失效，请重新统计后选择')
     }
     ids.add(id)
-    return { id, name, count, kind: 'group' }
+    return { id, name, count, kind: expected }
   })
   await ensureAbsent(target)
   const scope = date.format(range.start) + ' 至 ' + date.format(range.end - 1)
@@ -118,7 +120,7 @@ export async function exportGroups(source: ReadSource, bounds: AnnualBounds, gro
       if (message.type === 'complete') result.completed = message
     }, signal)
     const { completed } = result
-    if (!completed?.count) throw new ReaderError(422, '所选群聊在此期间没有可导出的消息')
+    if (!completed?.count) throw new ReaderError(422, '这段时间，所选会话里没有可以收集的消息。')
     signal.throwIfAborted()
     await ensureAbsent(target)
     await rename(temporary, target)

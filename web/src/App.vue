@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
+import ArchivesPanel from './ArchivesPanel.vue'
 import AccountChoices from './AccountChoices.vue'
 import { MAX_REQUEST_BYTES, rankingActive, taskActive, type TaskAction } from './api.js'
 import BootPanel from './BootPanel.vue'
@@ -17,16 +18,17 @@ const router = useRouter()
 const previewConstruction = computed(() => route.query.preview === 'construction')
 const construction = computed(() => previewConstruction.value || state.value?.startSupported === false)
 const showBoot = computed(() => construction.value || !state.value?.running)
-const historyPanel = ref<HTMLElement>()
+const shelf = ref<HTMLDialogElement>()
+const shelfOpen = ref(false)
+const shelfTab = ref<'materials' | 'letters' | 'tasks'>('materials')
+const archives = computed(() => state.value?.tasks.filter(task => task.hasMaterials) ?? [])
+const currentTask = computed(() => state.value?.tasks.find(taskActive))
+const autoOpen = ref('')
 const hasHistory = computed(() => !previewConstruction.value && !!state.value?.savedLetters.length)
-const sourceForm = reactive({ account: '', databasePath: '', manifestPath: '' })
-const details = ref<HTMLDetailsElement>()
 const chosenAccount = ref('')
-const accountChanged = ref(false)
 const prepareDialog = ref<HTMLDialogElement>()
 const manifestInput = ref<HTMLInputElement>()
 const chooseManifestButton = ref<HTMLButtonElement>()
-const fontInput = ref<HTMLInputElement>()
 const prepareId = ref('')
 const prepareNeedsFile = ref(false)
 let prepareSequence = 0
@@ -37,31 +39,44 @@ const prepareAccount = computed(() => state.value?.sources.find(source => source
 const hasActiveTask = computed(() => state.value?.tasks.some(taskActive) ?? false)
 const accountBusy = computed(() => picking.value || !!operation.value || !!state.value?.validating || hasActiveTask.value)
 const busy = computed(() => accountBusy.value || rankingActive(state.value?.rank))
-const verified = computed(() => {
-  const candidate = state.value?.verified
-  return !accountChanged.value && candidate?.id === chosenAccount.value ? candidate : undefined
-})
-const accountStatus = computed(() => {
-  if (operation.value === 'prepare' || state.value?.validating) return '正在准备读取'
-  return verified.value ? '已准备读取' : ''
-})
 const bootStatus = computed(() => {
-  if (operation.value === 'start') return '正在启动服务'
+  if (operation.value === 'start') return '正在等电脑微信回应…'
   if (state.value) return '这一年，你过得还好吗？'
   return statusError.value ? '未能读取服务状态' : '正在检查服务状态'
 })
 
+let firstVisit = !previewConstruction.value && route.name === 'boot'
 watch(state, snapshot => {
-  if (!snapshot?.running) {
-    chosenAccount.value = ''
-    accountChanged.value = false
-    return
+  if (!snapshot) return
+  if (firstVisit) {
+    firstVisit = false
+    if (snapshot.running && !busy.value) void detect()
   }
-  if (!snapshot.sources.some(source => source.id === chosenAccount.value)) {
-    chosenAccount.value = snapshot.selectedId || snapshot.verified?.id || snapshot.sources[0]?.id || ''
+  const accounts = snapshot.sources
+  if (!accounts.some(account => account.id === chosenAccount.value)) {
+    chosenAccount.value = accounts.length === 1 ? accounts[0].id : ''
+  }
+  if (!snapshot.verified && shelfTab.value !== 'letters') shelf.value?.close()
+  if (prepareId.value && !accounts.some(account => account.id === prepareId.value)) prepareDialog.value?.close()
+  const target = autoOpen.value && snapshot.tasks.find(task => task.id === autoOpen.value)
+  if (target && (target.sessionId || !taskActive(target))) {
+    autoOpen.value = ''
+    if (target.sessionId) openSession(target.sessionId)
   }
 }, { flush: 'sync' })
 
+function openShelf(tab: typeof shelfTab.value) {
+  shelfTab.value = tab
+  shelfOpen.value = true
+  shelf.value?.showModal()
+}
+
+async function detect() {
+  chosenAccount.value = ''
+  await act({ kind: 'detect' })
+}
+
+watch(() => route.fullPath, () => { shelf.value?.close(); window.scrollTo(0, 0) })
 watch(() => !showBoot.value && route.name === 'boot', active => {
   if (active) void router.replace({ name: 'workspace' })
 })
@@ -74,7 +89,7 @@ onBeforeUnmount(() => cancelSessionNavigation?.())
 
 async function stop() {
   if ((hasActiveTask.value || rankingActive(state.value?.rank)) &&
-      !window.confirm('停止服务将中止正在处理的任务。确定停止吗？')) return
+      !window.confirm('现在离开，会中断这次整理或写信。已经收好的材料和来信都会保留。确定结束服务吗？')) return
   if (await act({ kind: 'stop' })) await router.replace({ name: 'boot' })
 }
 
@@ -98,7 +113,6 @@ function resetPrepare() {
 async function prepare(manifestText?: string) {
   const id = prepareId.value
   if (!id || !prepareAccount.value || accountBusy.value) return
-  accountChanged.value = true
   const result = await act({
     kind: 'prepare',
     input: { id, consent: true, ...(manifestText === undefined ? {} : { manifestText }) },
@@ -111,7 +125,6 @@ async function prepare(manifestText?: string) {
     return
   }
   if (result.verified?.id !== id) return
-  accountChanged.value = false
   prepareDialog.value?.close()
 }
 
@@ -133,60 +146,44 @@ async function prepareFromFile(event: Event) {
   }
 }
 
-async function addSource() {
-  const manifestPath = sourceForm.manifestPath.trim()
-  const result = await act({
-    kind: 'sources',
-    input: {
-      account: sourceForm.account.trim(),
-      databasePath: sourceForm.databasePath.trim(),
-      ...(manifestPath ? { manifestPath } : {}),
-    },
-  })
-  if (!result) return
-  Object.assign(sourceForm, { account: '', databasePath: '', manifestPath: '' })
-  if (details.value) details.value.open = false
-  if (result.selectedId) chosenAccount.value = result.selectedId
-  accountChanged.value = true
-}
-
-async function selectDirectory() {
+async function selectDirectory(path?: string) {
   if (accountBusy.value) return
   error.value = ''
-  let location: string | null
   try {
-    location = await pick()
+    const location = path || await pick()
+    if (location) await act({ kind: 'discover', input: { location } })
   } catch (failure) {
     error.value = errorText(failure)
-    if (details.value) details.value.open = true
-    return
   }
-  if (!location) return
-  const result = await act({ kind: 'discover', input: { location } })
-  if (!result) {
-    sourceForm.databasePath = location
-    if (details.value) details.value.open = true
-    return
-  }
-  if (result.selectedId) {
-    chosenAccount.value = result.selectedId
-    accountChanged.value = result.verified?.id !== result.selectedId
-  }
-  if (details.value) details.value.open = false
 }
 
-async function exportGroups(input: { rankId: string; groupIds: string[] }) {
+type WritingMode = 'quick' | 'free'
+type Collect = { rankId: string; groupIds: string[]; mode?: WritingMode }
+
+function visitTask(id: string) {
+  shelf.value?.close()
+  return router.push({ name: 'task', params: { taskId: id } })
+}
+
+async function startTask(command: { kind: 'export'; input: Collect } | { kind: 'resume'; id: string; input: { mode: WritingMode } }) {
   const previous = new Set(state.value?.tasks.map(task => task.id))
-  const result = await act({ kind: 'export', input })
+  const result = await act(command)
   const created = result?.tasks.find(task => !previous.has(task.id))
-  if (created) await router.push({ name: 'task', params: { taskId: created.id } })
+  if (!created) return
+  await visitTask(created.id)
+  if (command.input.mode === 'free') {
+    if (created.sessionId) openSession(created.sessionId)
+    else if (taskActive(created)) autoOpen.value = created.id
+  }
 }
 
-function importFont(event: Event) {
-  const input = event.currentTarget as HTMLInputElement
-  const file = input.files?.[0]
-  input.value = ''
-  if (file) void act({ kind: 'font', file })
+function exportGroups(input: Collect) { return startTask({ kind: 'export', input }) }
+function resume(id: string, mode: WritingMode) { return startTask({ kind: 'resume', id, input: { mode } }) }
+
+async function deleteArchive(id: string) {
+  if (busy.value || !archives.value.some(item => item.id === id)) return
+  const result = await act({ kind: 'delete', id, input: { confirm: true } })
+  if (result && route.params.taskId === id) await router.replace({ name: 'workspace' })
 }
 
 function openSession(sessionId: string) {
@@ -228,127 +225,117 @@ function openSession(sessionId: string) {
 
 async function onTaskAction(id: string, action: TaskAction) {
   const result = await act({ kind: 'task', id, action })
-  if (action !== 'handoff') return
+  if (action !== 'handoff' || !result) return
   const sessionId = result?.tasks.find(task => task.id === id)?.sessionId
   if (sessionId) openSession(sessionId)
+  else if (result.tasks.some(task => task.id === id && taskActive(task))) autoOpen.value = id
 }
 </script>
 
 <template>
-  <main :class="showBoot ? 'boot-shell' : 'shell'">
+  <main :class="showBoot ? 'boot-shell' : 'writing-desk'">
     <header v-if="!embedded || !showBoot" class="topbar" :class="{ 'topbar-embedded': embedded }">
       <a v-if="!embedded" class="back-link" href="/">← 返回 DSH</a>
-      <button v-if="!showBoot" id="stop" class="button quiet" type="button"
-        :disabled="!!operation || picking" @click="stop">停止服务</button>
+      <template v-if="!showBoot">
+        <div class="brand">
+          <svg viewBox="0 0 28 24" aria-hidden="true"><rect x="2" y="5" width="24" height="16" rx="2"/><path d="m3 6 11 8 11-8M3 20l8-8m6 0 8 8"/></svg>
+          岁末来信
+        </div>
+        <span v-if="state?.verified" id="ready-account">{{ state.verified.label }}</span>
+        <nav class="desk-actions" aria-label="书桌">
+          <button v-if="state?.verified" type="button" @click="openShelf('materials')">材料存档</button>
+          <button v-if="hasHistory || state?.verified" type="button" @click="openShelf('letters')">历史来信</button>
+          <button id="stop" title="停止服务" type="button" :disabled="!!operation || picking" @click="stop">结束本次服务</button>
+        </nav>
+      </template>
     </header>
-    <p v-if="!showBoot && (statusError || (error && !prepareId))" id="page-error" class="notice error" role="alert">
+    <p v-if="!showBoot && !prepareId && !shelf?.open && (statusError || error)" id="page-error" class="notice error" role="alert">
       {{ statusError || error }}
     </p>
     <RouterView v-slot="{ Component }">
-      <template v-if="showBoot">
-        <component :is="route.name === 'boot' ? Component : BootPanel" :status="bootStatus"
-          :construction="construction" :error="previewConstruction ? '' : statusError || error" :has-history="hasHistory"
-          :disabled="!state || !!operation" :can-retry="!state && !!statusError"
-          @start="act({ kind: 'start' })" @retry="refresh" @history="historyPanel?.focus()" />
-        <div v-if="hasHistory && state" ref="historyPanel" class="shell boot-history" tabindex="-1">
-          <TasksPanel :tasks="state.savedLetters" :verified="false" :history="true"
-            :busy="false" :submitting="!!operation" @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
-        </div>
-      </template>
-      <div v-else-if="state && route.name !== 'boot'" id="workspace">
-        <header class="page-heading">
-          <div>
-            <h1>岁末来信</h1>
-            <p>选取一年的群聊记录，写一封给自己的信。</p>
+      <component v-if="showBoot" :is="route.name === 'boot' ? Component : BootPanel" :status="bootStatus"
+        :construction="construction" :error="previewConstruction ? '' : statusError || error" :has-history="hasHistory"
+        :disabled="!state || !!operation" :can-retry="!state && !!statusError"
+        @start="act({ kind: 'start' })" @retry="refresh" @history="openShelf('letters')" />
+      <section v-else-if="state && !state.verified" class="arrival">
+        <AccountChoices v-model="chosenAccount" :sources="state.sources" :status="state.accountStatus"
+          :disabled="busy" :pending="!!operation || state.validating" :picking="picking" :embedded="embedded"
+          @prepare="beginPrepare" @retry="detect" @directory="selectDirectory" />
+      </section>
+      <div v-else-if="state?.verified && route.name !== 'boot'" id="workspace" class="workspace">
+        <article v-if="route.name === 'workspace'" class="paper">
+          <div class="letterhead">
+            <div>
+              <h1>给这一年的自己，写封信</h1>
+              <p>有些随口说过的话，回头再看，才发现值得写进信里。</p>
+            </div>
+            <svg viewBox="0 0 148 84" class="postmark" aria-hidden="true">
+              <g transform="rotate(-12 102 42)">
+                <circle cx="102" cy="42" r="38"/><circle cx="102" cy="42" r="33" stroke-dasharray="1 2.5"/>
+                <path d="M74 31h56M74 53h56M98 18l4 4 4-4m-4 4v5m-4 38 4-4 4 4m-4-4v-5"/>
+                <text x="103" y="48" text-anchor="middle">岁末</text>
+              </g>
+              <path v-for="y in [28,36,44,52]" :key="y" :transform="'translate(0 '+y+')'" d="M0 0c25-14 42 14 74 0"/>
+            </svg>
           </div>
-          <span v-if="verified" id="ready-account" class="account-tag">{{ verified.label }}</span>
-        </header>
-        <div class="layout">
-          <div class="flow">
-            <section class="panel" aria-labelledby="account-heading">
-              <div class="heading-row">
-                <h2 id="account-heading">微信账号</h2>
-                <span v-if="accountStatus" id="account-status" class="account-state" role="status">{{ accountStatus }}</span>
-              </div>
-              <form id="verify-form" class="inline-form" @submit.prevent="beginPrepare">
-                <AccountChoices v-model="chosenAccount" :sources="state.sources" :disabled="accountBusy"
-                  @update:model-value="accountChanged = true" />
-                <button id="verify" class="button" type="submit" :disabled="accountBusy || !chosenAccount">准备读取数据</button>
-              </form>
-              <div v-if="embedded" class="source-picker">
-                <button class="button quiet" type="button" aria-describedby="source-picker-hint"
-                  :disabled="accountBusy" @click="selectDirectory">
-                  {{ picking ? '正在选择目录' : operation === 'discover' ? '正在查找微信资料' : '选择微信位置' }}
-                </button>
-                <p id="source-picker-hint">可选微信安装目录，或微信设置「文件管理」中的资料目录。</p>
-              </div>
-              <details id="source-details" ref="details" class="source-details">
-                <summary>添加本机资料</summary>
-                <form id="source-form" class="form-stack" @submit.prevent="addSource">
-                  <label class="field">
-                    <span>账号标识</span>
-                    <input v-model="sourceForm.account" name="account" type="text" required autocomplete="off" spellcheck="false">
-                  </label>
-                  <label class="field">
-                    <span>微信数据库目录（绝对路径）</span>
-                    <input v-model="sourceForm.databasePath" name="databasePath" type="text" required autocomplete="off" spellcheck="false">
-                  </label>
-                  <label class="field">
-                    <span>已有读取资料的清单路径（可选）</span>
-                    <input v-model="sourceForm.manifestPath" name="manifestPath" type="text" autocomplete="off" spellcheck="false">
-                  </label>
-                  <div>
-                    <button id="add-source" class="button quiet" type="submit" :disabled="accountBusy">添加资料</button>
-                  </div>
-                </form>
-              </details>
-            </section>
-            <RankingPanel v-if="verified" :key="verified.id" :rank="state.rank" :busy="busy" :requesting="operation === 'rank'"
-              @rank="act({ kind: 'rank', input: $event })" @export="exportGroups"
-              @error="error = $event" />
-            <section v-if="state.hasFont !== undefined" class="panel" aria-labelledby="font-heading">
-              <div class="heading-row">
-                <h2 id="font-heading">来信字体</h2>
-                <span class="account-state">{{ state.hasFont ? '已导入仓耳今楷 02 W04' : '使用本机楷体' }}</span>
-              </div>
-              <p id="font-hint" class="empty">可导入内嵌仓耳今楷 02 W04 的本机 HTML 或字体 CSS。</p>
-              <input ref="fontInput" type="file" accept=".html,.htm,.css" aria-label="来信字体文件" hidden @change="importFont">
-              <button class="button quiet" type="button" aria-describedby="font-hint" :disabled="busy"
-                @click="fontInput?.click()">{{ operation === 'font' ? '正在导入' : '导入来信字体' }}</button>
-            </section>
-          </div>
-          <component :is="Component" :tasks="verified ? state.tasks : state.savedLetters"
-            :verified="!!verified" :history="!verified" :busy="busy"
-            :submitting="!!operation" :handoff-available="state.hasFont !== undefined" :quick-available="state.quickAvailable"
-            @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
-        </div>
+          <button v-if="currentTask" type="button" class="bookmark" @click="visitTask(currentTask.id)">
+            <span>上一封信还在准备中</span><strong>查看进度 →</strong>
+          </button>
+          <button v-else-if="archives.length" type="button" class="bookmark" @click="openShelf('materials')">
+            <span>上次收集的材料还在，想接着写吗？</span><strong>查看 {{ archives.length }} 份存档 →</strong>
+          </button>
+          <RankingPanel :key="state.verified.id" :rank="state.rank" :busy="busy" :requesting="operation === 'rank'"
+            :quick-available="state.quickAvailable" :handoff-available="state.handoffAvailable"
+            @rank="act({ kind: 'rank', input: $event })" @export="exportGroups" @error="error = $event" />
+        </article>
+        <component v-else :is="Component" :tasks="state.tasks" :verified="true" :busy="busy"
+          :submitting="!!operation" :handoff-available="state.handoffAvailable" :quick-available="state.quickAvailable"
+          @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
       </div>
     </RouterView>
+
+    <dialog ref="shelf" class="shelf" aria-label="我的书架" @close="shelfOpen = false">
+      <template v-if="shelfOpen && state">
+        <div class="shelf-tabs">
+          <button v-if="state.verified" :aria-pressed="shelfTab === 'materials'" @click="shelfTab = 'materials'">材料存档</button>
+          <button :aria-pressed="shelfTab === 'letters'" @click="shelfTab = 'letters'">历史来信</button>
+          <button v-if="state.verified" :aria-pressed="shelfTab === 'tasks'" @click="shelfTab = 'tasks'">全部记录</button>
+          <button aria-label="关闭" class="shelf-close" @click="shelf?.close()">×</button>
+        </div>
+        <p v-if="error || statusError" class="notice error" role="alert">{{ error || statusError }}</p>
+        <ArchivesPanel v-if="shelfTab === 'materials' && state.verified" :archives="archives" :busy="busy"
+          :quick-available="state.quickAvailable" :handoff-available="state.handoffAvailable"
+          @folder="onTaskAction($event, 'folder')" @resume="resume" @remove="deleteArchive" />
+        <TasksPanel v-else :key="shelfTab" :tasks="shelfTab === 'tasks' ? state.tasks : state.savedLetters"
+          :verified="shelfTab === 'tasks' && !!state.verified" :history="shelfTab === 'letters'" :busy="busy"
+          :submitting="!!operation" :handoff-available="state.handoffAvailable" :quick-available="state.quickAvailable"
+          @select-task="shelf?.close()" @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
+      </template>
+    </dialog>
+
     <dialog ref="prepareDialog" class="panel prepare-dialog" aria-labelledby="prepare-heading" aria-describedby="prepare-copy"
       @close="resetPrepare" @cancel="operation && $event.preventDefault()">
-      <h2 id="prepare-heading">{{ prepareNeedsFile ? '未能自动取得读取密钥' : '授权读取微信聊天记录' }}</h2>
+      <h2 id="prepare-heading">{{ prepareNeedsFile ? '再确认一下读取资料' : '可以翻开这一年的聊天吗？' }}</h2>
       <div id="prepare-copy" class="prepare-copy">
         <template v-if="prepareNeedsFile">
-          <p>未能为 <strong>{{ prepareAccount?.label }}</strong> 自动取得可用的数据库读取密钥。</p>
-          <p v-if="state?.prepareNotice">{{ state.prepareNotice }}</p>
-          <p>请确认微信已登录并保持运行，取消后重新点击「准备读取数据」；也可以选择已有的授权读取配置 JSON 文件继续。</p>
+          <p>已经找到 <strong>{{ prepareAccount?.label }}</strong> 的聊天目录，但还缺少可用的读取配置。请选择这个账号已有的授权配置文件（JSON）。</p>
+          <p>只在本次服务中使用这份配置。没有合适的文件，可以先取消，已写好的信依然可以打开。</p>
         </template>
         <template v-else>
-          <p>准备后，岁末来信可以读取 <strong>{{ prepareAccount?.label }}</strong> 的本机微信聊天记录。</p>
-          <p>同意后，岁末来信会先验证并复用本机保存的数据库密钥缓存。需要补充时，会在 Windows 上以只读方式扫描正在运行的微信进程内存，只识别并逐库校验数据库密钥，不保留其他内存内容，也不会把密钥发送到网络。通过的密钥保存在本机插件数据目录，供下次自动复用。</p>
-          <p>每次启动服务后，读取聊天资料仍需重新授权。使用已有的授权配置时，只将本次会话使用的密钥保留在内存。</p>
-          <p>生成来信时，模型会处理本次导出的聊天材料。使用远程模型时，参与生成的内容可能会发送至模型提供方。</p>
+          <p>同意后，岁末来信会在这台电脑上验证 <strong>{{ prepareAccount?.label }}</strong> 的读取资料。接下来，由你决定看哪段时间、哪些对话和群聊。</p>
+          <p>本次读取凭据只在内存里使用，停止服务后释放。收集的聊天文本、阅读笔记和来信会保存在本机。</p>
+          <p>只有选择写信并确认后，材料才会交给模型。使用远程模型时，相关内容可能会发送给模型提供方。</p>
         </template>
       </div>
       <input id="prepare-file" ref="manifestInput" type="file" accept=".json,application/json" aria-label="已有授权读取配置 JSON"
         hidden @change="prepareFromFile">
       <p v-if="error" class="notice error" role="alert">{{ error }}</p>
       <div class="prepare-actions">
-        <button class="button quiet" type="button" autofocus :disabled="!!operation" @click="prepareDialog?.close()">取消</button>
+        <button class="button quiet" type="button" autofocus :disabled="!!operation" @click="prepareDialog?.close()">先等等</button>
         <button v-if="prepareNeedsFile" ref="chooseManifestButton" class="button" type="button" :disabled="!!operation"
-          @click="manifestInput?.click()">{{ operation === 'prepare' ? '正在准备读取' : '选择配置文件' }}</button>
+          @click="manifestInput?.click()">{{ operation === 'prepare' ? '正在确认' : '选择配置文件' }}</button>
         <button v-else class="button" type="button" :disabled="!!operation" @click="prepare()">
-          {{ operation === 'prepare' ? '正在准备读取' : '同意并准备' }}
+          {{ operation === 'prepare' ? '正在确认' : '同意并继续' }}
         </button>
       </div>
     </dialog>

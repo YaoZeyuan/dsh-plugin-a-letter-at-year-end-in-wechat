@@ -2,6 +2,7 @@ import { closeAllMessageConnections, SqlcipherReader } from '../reader/sqlcipher
 import type { Source } from '../reader/source.js'
 import { ReaderError, record } from '../shared/input.js'
 import type { AnnualSession } from './annual-export-worker.js'
+import { annualSessionKind } from './annual-session-kind.js'
 
 type Candidate = Omit<AnnualSession, 'count'>
 export type AnnualRankPlan = {
@@ -23,12 +24,14 @@ export type AnnualRankMessage = { type: 'plan'; plan: AnnualRankPlan }
 function planAnnual(reader: SqlcipherReader): AnnualRankPlan {
   const memberId = reader.ownerUsername()
   if (!memberId) throw new ReaderError(409, '当前读取账号无法确认本人身份')
-  const groups = new Map<string, Candidate>()
-  for (const { id, name } of reader.conversations('', 'group', 0, Number.MAX_SAFE_INTEGER).items) {
-    if (id.endsWith('@chatroom') && !id.startsWith('@') && !id.startsWith('fake_')) groups.set(id, { id, name, kind: 'group' })
+  const conversations = new Map<string, Candidate>()
+  for (const { id, name, kind } of reader.conversations('', 'all', 0, Number.MAX_SAFE_INTEGER).items) {
+    const expected = annualSessionKind(id)
+    if (id !== memberId && expected && kind === expected) conversations.set(id, { id, name, kind: expected })
   }
-  const sessions = [...groups.values()]
-  return { memberId, sessions, shards: reader.historyCountSources([...groups.keys()]).ordinary }
+  const { ordinary, businessSessions } = reader.historyCountSources([...conversations.keys()])
+  for (const id of businessSessions) conversations.delete(id)
+  return { memberId, sessions: [...conversations.values()], shards: ordinary }
 }
 
 function send(result: AnnualRankMessage) {

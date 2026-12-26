@@ -1,7 +1,7 @@
 {
   "name": "dsh-plugin-a-letter-at-year-end-in-wechat",
   "version": "0.1.6",
-  "description": "在 DSH 中用本机微信群聊写一封岁末来信",
+  "description": "在 DSH 中用本机微信对话和群聊写一封岁末来信",
   "license": "MIT",
   "type": "module",
   "main": "./dist/host.js",

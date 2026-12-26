@@ -109,8 +109,15 @@ try {
   })
   const iframe = rightPane.locator('iframe[title="岁末来信"]:visible')
   const panel = iframe.contentFrame()
-  const consentDialog = panel.getByRole('dialog', { name: '授权读取微信聊天记录' })
-  const prepareButton = panel.getByRole('button', { name: '准备读取数据', exact: true })
+  const consentDialog = panel.getByRole('dialog', { name: '可以翻开这一年的聊天吗？', exact: true })
+  const prepareButton = panel.locator('#verify')
+  const selected = panel.locator('#account .account-choice.single')
+  const shelf = panel.locator('dialog.shelf[open]')
+  const closeShelf = () => shelf.getByRole('button', { name: '关闭', exact: true }).click()
+  const openHistory = async () => {
+    await panel.getByRole('button', { name: '历史来信', exact: true }).click()
+    await shelf.getByRole('heading', { name: '历史来信', exact: true }).waitFor()
+  }
   const openConsent = async () => {
     await prepareButton.click()
     await consentDialog.waitFor()
@@ -118,15 +125,13 @@ try {
   const cancelConsent = async () => {
     const previous = prepareRequests
     await openConsent()
-    await consentDialog.getByRole('button', { name: '取消', exact: true }).click()
+    await consentDialog.getByRole('button', { name: '先等等', exact: true }).click()
     await consentDialog.waitFor({ state: 'hidden' })
     assert.equal(prepareRequests, previous, '取消授权时不应发送准备请求')
     assert.equal(await panel.getByRole('button', { name: '统计本人发言', exact: true }).count(), 0)
   }
   async function assertAccountProfile() {
-    const selected = panel.locator('#account label:has(input[type="radio"]:checked)')
     await selected.getByText('合成账号', { exact: true }).waitFor()
-    await selected.getByText(fixture.source.account, { exact: true }).waitFor()
     const avatar = selected.locator('.account-avatar img')
     await avatar.scrollIntoViewIfNeeded()
     await avatar.waitFor()
@@ -201,25 +206,24 @@ try {
     }), { cause: error })
   }
   await panel.getByRole('button', { name: '启动岁末来信' }).click()
-  await panel.getByRole('heading', { name: '微信账号', exact: true }).waitFor()
+  const chooseLocation = panel.getByRole('button', { name: '选择微信存储位置', exact: true })
+  await chooseLocation.waitFor()
   const framePath = () => panel.locator('body').evaluate(() => window.location.pathname)
   const workspacePath = pageUrl.pathname + 'workspace'
   assert.equal(await framePath(), workspacePath, '启动后应打开专用工作区路由')
   if (manual) {
-    await panel.getByText('添加本机资料', { exact: true }).click()
-    await panel.getByLabel('账号标识').fill(fixture.source.account)
-    await panel.getByLabel('微信数据库目录（绝对路径）').fill(databasePath)
-    await panel.getByRole('button', { name: '添加资料' }).click()
-  } else {
-    const [discovery] = await Promise.all([
-      page.waitForResponse(response => new URL(response.url()).pathname === pageUrl.pathname + 'api/sources/discover'),
-      panel.getByRole('button', { name: '选择微信位置', exact: true }).click(),
-    ])
-    assert.ok(discovery.ok(), '从模拟的桌面目录选择器查找合成账号')
-    assert.deepEqual(discovery.request().postDataJSON(), { location: dataLocation })
+    await panel.getByText('粘贴文件夹路径', { exact: true }).click()
+    await panel.locator('#location').fill(dataLocation)
   }
-  const selected = panel.locator('#account label:has(input[type="radio"]:checked)')
+  const [discovery] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === pageUrl.pathname + 'api/sources/discover'),
+    manual ? panel.locator('#locate').click() : chooseLocation.click(),
+  ])
+  assert.ok(discovery.ok(), '通过微信存储位置查找合成账号')
+  assert.deepEqual(discovery.request().postDataJSON(), { location: dataLocation })
   await selected.getByText(fixture.source.account, { exact: true }).waitFor()
+  assert.equal(await chooseLocation.count(), 0, '已找到账号时隐藏目录选择入口')
+  assert.equal(await selected.getByRole('radio').count(), 0, '只有一个账号时直接确认')
   assert.equal(await selected.getByText('合成账号', { exact: true }).count(), 0, '首次授权前不读取联系人资料')
   assert.equal(avatarRequests, 0)
   assert.equal(await panel.locator('#ready-account').count(), 0)
@@ -228,7 +232,7 @@ try {
   await openConsent()
   const [automatic] = await Promise.all([
     page.waitForResponse(response => isPrepare(response.request())),
-    consentDialog.getByRole('button', { name: '同意并准备', exact: true }).click(),
+    consentDialog.getByRole('button', { name: '同意并继续', exact: true }).click(),
   ])
   assert.ok(automatic.ok(), '同意后应开始尝试现有读取资料')
   assert.equal(prepareRequests, 1, '只有明确同意后才发送一次自动准备请求')
@@ -239,7 +243,7 @@ try {
   if (manual) {
     assert.equal(prepared.prepareFileRequired, true, '找不到现有配置时应要求选择文件')
     assert.equal(prepared.verified, undefined)
-    const picker = panel.getByRole('dialog', { name: '未能自动取得读取密钥' })
+    const picker = panel.getByRole('dialog', { name: '再确认一下读取资料' })
     await picker.waitFor()
     await picker.getByRole('button', { name: '选择配置文件', exact: true }).waitFor()
     const [explicit] = await Promise.all([
@@ -255,33 +259,58 @@ try {
     prepared = await explicit.json()
   }
   assert.equal(prepared.verified?.id, submittedConsent.id)
-  await panel.getByText('已准备读取', { exact: true }).waitFor()
-  await assertAccountProfile()
+  await panel.locator('#workspace').waitFor()
+  assert.equal(await panel.locator('#ready-account').textContent(), '合成账号')
+  assert.equal(prepared.sources.find(source => source.id === submittedConsent.id)?.avatarUrl, avatarUrl)
+  const selection = panel.locator('#ranking')
+  assert.ok(await selection.getByRole('radio', { name: '快速模式', exact: true }).isChecked())
+  await selection.getByRole('radio', { name: '自由模式', exact: true }).waitFor()
   const ranges = letterDateRanges()
   assert.equal(await panel.getByLabel('开始日期').inputValue(), ranges.annual.start)
   assert.equal(await panel.getByLabel('结束日期').inputValue(), ranges.annual.end)
   await panel.getByRole('button', { name: '最近 365 天' }).click()
   assert.equal(await panel.getByLabel('开始日期').inputValue(), ranges.recent.start)
   assert.equal(await panel.getByLabel('结束日期').inputValue(), ranges.recent.end)
-  await panel.getByRole('button', { name: '恢复默认日期' }).click()
+  await panel.getByLabel('选择年份').selectOption('2024')
+  assert.equal(await panel.getByLabel('开始日期').inputValue(), '2024-01-01')
+  assert.equal(await panel.getByLabel('结束日期').inputValue(), '2024-12-31')
+  await panel.getByLabel('选择年份').selectOption(ranges.annual.start.slice(0, 4))
+  await panel.getByText('想把手机上的聊天也写进信里？').click()
+  await panel.getByText(/聊天记录管理 → 导入聊天记录/u).waitFor()
   assert.equal(await panel.getByLabel('开始日期').inputValue(), ranges.annual.start)
   await panel.getByLabel('开始日期').fill(format.format(fixture.bounds.start))
   await panel.getByLabel('结束日期').fill(format.format(fixture.bounds.end - 1))
   await panel.getByRole('button', { name: '统计本人发言' }).click()
-  await panel.getByText('已选 3 个群聊 · 本人发言 98 / 100 条').waitFor({ timeout: 120_000 })
-  assert.equal(await panel.locator('#coverage').textContent(), '98%')
+  await panel.locator('#selection-count').waitFor({ timeout: 120_000 })
+  assert.equal(await panel.locator('#coverage').textContent(), '88.57%')
+  await panel.getByText('调整会话', { exact: true }).click()
+  await panel.getByText('已选 3 个会话 · 本人发言 155 / 175 条').waitFor()
+  const direct = panel.getByRole('checkbox', { name: /同行者/u })
+  assert.ok(await direct.isChecked())
+  await panel.getByRole('button', { name: '取消勾选所有对话' }).click()
+  assert.ok(!await direct.isChecked())
   await panel.getByLabel('按本人发言数选择').selectOption('all')
   assert.equal(await panel.locator('#coverage').textContent(), '100%')
-  await panel.getByLabel('输入群数').fill('2')
+  await panel.getByLabel('输入会话数').fill('2')
   await panel.getByRole('button', { name: '应用' }).click()
-  await panel.getByText('已选 2 个群聊 · 本人发言 80 / 100 条').waitFor()
-  await panel.getByRole('checkbox', { name: '测试群 3' }).check()
-  assert.equal(await panel.locator('#coverage').textContent(), '98%')
-  await panel.getByRole('button', { name: '导出 TXT' }).click()
-  await panel.getByRole('heading', { name: '任务详情', exact: true }).waitFor({ timeout: 120_000 })
+  await panel.getByText('已选 2 个会话 · 本人发言 115 / 175 条').waitFor()
+  await panel.getByRole('checkbox', { name: '测试群 2' }).check()
+  assert.equal(await panel.locator('#coverage').textContent(), '88.57%')
+  await panel.locator('#write-letter').click()
+  const confirm = panel.getByRole('dialog', { name: '确认这次写信的材料' })
+  await confirm.getByText(/1 个对话、2 个群聊/u).waitFor()
+  await confirm.getByRole('button', { name: '取消' }).click()
+  await selection.getByRole('button', { name: '只收集材料', exact: true }).click()
+  const detail = panel.locator('#workspace .tasks.detail')
+  await detail.waitFor({ timeout: 120_000 })
   const taskPath = await framePath()
   assert.match(taskPath, /\/tasks\/[0-9a-f-]{36}$/u, '提交导出后应打开当前任务详情路由')
-  await panel.getByText('TXT 已就绪', { exact: true }).waitFor({ timeout: 120_000 })
+  await detail.locator('[data-task-status][data-status="ready"]').waitFor({ timeout: 120_000 })
+  await panel.getByRole('button', { name: '材料存档', exact: true }).click()
+  await shelf.getByRole('button', { name: '从这份存档开始' }).waitFor()
+  await shelf.getByRole('button', { name: '删除存档', exact: true }).click()
+  await shelf.getByRole('button', { name: '保留存档' }).click()
+  await closeShelf()
   assert.ok(await panel.getByRole('radio', { name: '快速模式', exact: true }).isChecked(), '默认应选择快速模式')
   await panel.getByRole('radio', { name: '自由模式', exact: true }).check()
 
@@ -308,19 +337,24 @@ try {
   assert.ok(frame)
   const reloaded = await frame.goto(new URL(taskPath, url).href)
   assert.ok(reloaded?.ok(), '任务深链应能直接刷新')
-  await panel.getByRole('heading', { name: '任务详情', exact: true }).waitFor()
-  await panel.getByText('来信已生成', { exact: true }).waitFor()
+  await detail.locator('[data-task-status][data-status="completed"]').waitFor().catch(async failure => {
+    const text = await panel.locator('body').innerText()
+    throw new Error('合成来信返回页面未显示完成状态 ' + text.slice(0, 360), { cause: failure })
+  })
   assert.equal(await framePath(), taskPath)
-  await panel.getByRole('button', { name: '打开 DSH 对话', exact: true }).click()
+  await detail.locator('[data-task-session]').click()
   await letterConversation.waitFor()
   assert.equal(handoffRequests, 1, '再次打开对话不应重复提交提示词')
-  const download = await panel.getByRole('link', { name: '下载 HTML' }).getAttribute('href')
+  const download = await detail.locator('[data-task-download]').getAttribute('href')
   const letter = new URL(download, url)
   letter.search = ''
   assert.equal(letter.pathname, pageUrl.pathname + 'letters/' + id)
-  await panel.getByRole('link', { name: '全部任务', exact: true }).click()
-  await panel.getByRole('heading', { name: '写信任务', exact: true }).waitFor()
+  await detail.getByRole('link', { name: '回到书桌', exact: true }).click()
+  await selection.waitFor()
   assert.equal(await framePath(), workspacePath)
+  await openHistory()
+  await shelf.getByRole('button', { name: '全部记录', exact: true }).click()
+  await shelf.getByRole('heading', { name: '写信记录', exact: true }).waitFor()
   const dataDir = process.env.YEAR_END_LETTER_SMOKE_DATA
   if (dataDir) {
     const directory = join(dataDir, 'tasks', id)
@@ -332,7 +366,7 @@ try {
     const file = await readFile(join(directory, '来信.html'), 'utf8')
     assert.match(file, /根据合成群聊完成的验收来信/)
   }
-  await panel.getByRole('button', { name: '打开来信', exact: true }).click()
+  await shelf.locator('[data-task-open]').click()
   const letterPreview = panel.getByRole('dialog', { name: '来信预览' })
   await letterPreview.waitFor()
   const previewFrame = letterPreview.locator('iframe[title="岁末来信 HTML"]')
@@ -340,6 +374,7 @@ try {
   await previewFrame.contentFrame().getByRole('heading', { name: '岁末来信', exact: true }).waitFor()
   await letterPreview.getByRole('button', { name: '关闭预览' }).click()
   await letterPreview.waitFor({ state: 'hidden' })
+  await closeShelf()
   if (process.argv.includes('--open')) {
     const response = await context.request.post(new URL(pageUrl.pathname + 'api/tasks/' + id + '/open', url).href, {
       headers: { 'X-Year-End-Letter': '1' }, data: {},
@@ -352,10 +387,10 @@ try {
   await letterPage.getByText('这是一封由 DSH 脚本模型根据合成群聊完成的验收来信。').waitFor()
   await letterPage.close()
 
-  await panel.getByRole('button', { name: '停止服务', exact: true }).click()
+  await panel.locator('#stop').click()
   await panel.locator('#start:enabled').waitFor()
-  await panel.getByRole('heading', { name: '历史来信', exact: true }).waitFor()
-  const historyDownload = panel.getByRole('link', { name: '下载 HTML', exact: true })
+  await openHistory()
+  const historyDownload = shelf.getByRole('link', { name: '下载 HTML', exact: true })
   await historyDownload.waitFor()
   const stoppedLetter = new URL(await historyDownload.getAttribute('href'), url)
   stoppedLetter.search = ''
@@ -364,6 +399,7 @@ try {
   await historyPage.goto(stoppedLetter.href)
   await historyPage.getByText('这是一封由 DSH 脚本模型根据合成群聊完成的验收来信。').waitFor()
   await historyPage.close()
+  await closeShelf()
 
   await tab.hover()
   await tab.locator('[data-dockkit-tab-close]').click()
@@ -371,8 +407,9 @@ try {
   await iframe.waitFor({ state: 'detached' })
   await entry.click()
   await panel.locator('#start:enabled').waitFor()
-  await panel.getByRole('heading', { name: '历史来信', exact: true }).waitFor()
+  await openHistory()
   await historyDownload.waitFor()
+  await closeShelf()
 
   const [restarted] = await Promise.all([
     page.waitForResponse(response => new URL(response.url()).pathname === pageUrl.pathname + 'api/start'),
@@ -389,7 +426,7 @@ try {
   assert.equal(await tab.count(), 1)
   assert.equal(await iframe.count(), 1)
 
-  console.log(JSON.stringify({ taskId: id, fixture: root, groups: 3, coverage: 98, letter: letter.href,
+  console.log(JSON.stringify({ taskId: id, fixture: root, conversations: 3, coverage: 88.57, letter: letter.href,
     source: manual ? 'manual' : 'mocked-desktop-directory-picker',
     consentBeforePrepare: true, profileAfterPrepare: true, profileAfterRestart: true, avatar: 'intercepted-fixture',
     historyAfterStop: true, fileFallback: manual, reauthorizationAfterRestart: true,

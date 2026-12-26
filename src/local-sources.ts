@@ -214,16 +214,17 @@ export async function discoverSources({
   const defaults = dataDirectories(documents)
   if (platform === 'darwin') defaults.push(...macDirectories(userHome, macBundleIds))
   const direct = await collect(defaults, platform)
-  if (direct.length) return direct
+  if (direct.length && (platform !== 'win32' || !native)) return direct
 
   if (platform === 'win32') {
     if (native) {
       const knownDocuments = await powershell("[Environment]::GetFolderPath('MyDocuments')")
       const moved = knownDocuments.filter(path => path.toLowerCase() !== documents.toLowerCase())
-      const relocated = await collect(moved.flatMap(dataDirectories), platform)
-      if (relocated.length) return relocated
+      defaults.push(...moved.flatMap(dataDirectories))
     }
-    const configured = await collect(await configuredWindowsDirectories(appData ?? (native ? process.env.APPDATA : undefined)), platform)
+    // A historical account at the default location can coexist with today's configured folder.
+    const configured = await collect([...defaults, ...await configuredWindowsDirectories(
+      appData ?? (native ? process.env.APPDATA : undefined))], platform)
     if (configured.length) return configured
 
     const standard = installationRoots ?? (native

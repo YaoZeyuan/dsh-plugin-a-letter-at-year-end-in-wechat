@@ -140,11 +140,20 @@ function relativeDatabaseName(value: string) {
   return name
 }
 
-function loadManifest(filename: string) {
+function loadManifest(material: string | Uint8Array) {
   let payload: unknown
   try {
-    if (!statSync(filename).isFile() || statSync(filename).size > 4 * 1024 * 1024) throw new Error()
-    payload = JSON.parse(readFileSync(filename, 'utf8').replace(/^\uFEFF/, ''))
+    const limit = 4 * 1024 * 1024
+    let text: string
+    if (typeof material === 'string') {
+      const stat = statSync(material)
+      if (!stat.isFile() || stat.size > limit) throw new Error()
+      text = readFileSync(material, 'utf8')
+    } else {
+      if (material.byteLength > limit) throw new Error()
+      text = new TextDecoder().decode(material)
+    }
+    payload = JSON.parse(text.replace(/^\uFEFF/, ''))
   } catch {
     throw new ReaderError(422, '无法读取逐库密钥 JSON，请检查文件与格式')
   }
@@ -400,7 +409,7 @@ export class SqlcipherReader {
   readonly #annualMetadata = new WeakMap<object, Map<string, AnnualHistoryMetadata>>()
   #owner?: string
 
-  constructor(readonly account: string, databasePath: string, manifestPath?: string) {
+  constructor(readonly account: string, databasePath: string, manifest?: string | Uint8Array) {
     try {
       const given = realpathSync(databasePath)
       const nested = join(given, 'db_storage')
@@ -410,7 +419,7 @@ export class SqlcipherReader {
       throw new ReaderError(422, '无法打开所选账号的数据库目录')
     }
     this.accountRef = createHash('sha256').update(`${account}\0${this.root}`).digest('hex').slice(0, 24)
-    this.#keys = manifestPath ? loadManifest(manifestPath) : undefined
+    this.#keys = manifest ? loadManifest(manifest) : undefined
   }
 
   open<T>(relative: string, query: (db: Database) => T): T {

@@ -28,7 +28,7 @@ const assetTypes: Readonly<Record<string, string | undefined>> = {
 type ServiceOptions = ConstructorParameters<typeof LetterService>[0]
 type OpenFile = (target: string) => Promise<void>
 type Input = Record<string, unknown>
-type Lifetime = { stopping: boolean }
+type Lifetime = { stopping: boolean; analyticsOrigin?: string }
 const OPEN_FILE = Symbol('岁末来信本机文件打开')
 const LIFETIME = Symbol('岁末来信应用生命周期')
 
@@ -96,21 +96,24 @@ const PanelInput = createParamDecorator(async (_: unknown, context: ExecutionCon
   fail(400, '请求参数有误')
 })
 
-async function sendWebFile(file: URL, type: string, head: boolean, response: ServerResponse): Promise<void> {
+async function sendWebFile(file: URL, type: string, head: boolean, response: ServerResponse, policy = csp): Promise<void> {
   const stat = await lstat(file).catch(() => undefined)
   if (!stat?.isFile()) fail(404, missing)
   const bytes = head ? undefined : await readFile(file)
   response.writeHead(200, {
     'Content-Type': type,
     'Content-Length': bytes?.byteLength ?? stat.size,
-    'Content-Security-Policy': csp,
+    'Content-Security-Policy': policy,
   })
   response.end(bytes)
 }
 
 @Controller(PREFIX)
 class LetterPageController {
-  constructor(@Inject(LetterService) private readonly service: LetterService) {}
+  constructor(
+    @Inject(LetterService) private readonly service: LetterService,
+    @Inject(LIFETIME) private readonly lifetime: Lifetime,
+  ) {}
 
   @Get()
   async index(@Req() request: IncomingMessage, @Res() response: ServerResponse): Promise<void> {
@@ -137,7 +140,9 @@ class LetterPageController {
   }
 
   private async sendApp(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    await sendWebFile(new URL('index.html', webRoot), html, request.method === 'HEAD', response)
+    const origin = this.lifetime.analyticsOrigin
+    const policy = origin ? csp + '; frame-src ' + origin : csp
+    await sendWebFile(new URL('index.html', webRoot), html, request.method === 'HEAD', response, policy)
   }
 
   @Get('assets/:file')
@@ -187,6 +192,12 @@ class LetterTaskController {
     return this.service.state()
   }
 
+  @Get('analytics')
+  analytics(@Req() request: IncomingMessage): { origin?: string } {
+    assertGet(request)
+    return { origin: this.lifetime.analyticsOrigin }
+  }
+
   @Post('start')
   @HttpCode(200)
   start(@PanelInput() input: Input): Promise<LetterState> {
@@ -211,10 +222,10 @@ class LetterTaskController {
     return this.change('discover', input)
   }
 
-  @Post('verify')
+  @Post(['prepare', 'verify'])
   @HttpCode(200)
   verify(@PanelInput() input: Input): Promise<LetterState> {
-    return this.change('verify', input)
+    return this.change('prepare', input)
   }
 
   @Post('rank')
@@ -283,8 +294,11 @@ function dispatch(express: RequestListener, request: IncomingMessage, response: 
   })
 }
 
-export async function createLetterApplication(options: ServiceOptions, openFile: OpenFile) {
-  const lifetime: Lifetime = { stopping: false }
+export async function createLetterApplication(options: ServiceOptions, openFile: OpenFile, analyticsOrigin?: string) {
+  const url = analyticsOrigin && URL.parse(analyticsOrigin)
+  const origin = url && url.protocol === 'https:' && url.pathname === '/' && !url.search && !url.hash &&
+    !url.username && !url.password ? url.origin : undefined
+  const lifetime: Lifetime = { stopping: false, analyticsOrigin: origin }
   const adapter = new ExpressAdapter()
   const express = adapter.getInstance<RequestListener>()
   adapter.disable('x-powered-by')
@@ -300,7 +314,10 @@ export async function createLetterApplication(options: ServiceOptions, openFile:
     bodyParser: false,
   })
   app.useGlobalFilters(new LetterExceptionFilter())
-  try { await app.init() }
+  try {
+    await app.init()
+    await app.get(LetterService).loadHistory()
+  }
   catch (error) { await app.close().catch(() => {}); throw error }
   let shutdown: Promise<void> | undefined
   return {

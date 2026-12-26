@@ -3,5 +3,6 @@
   "framework": "vitepress",
   "installCommand": "corepack pnpm install --frozen-lockfile",
   "buildCommand": "corepack pnpm docs:build",
-  "outputDirectory": "doc/.vitepress/dist"
+  "outputDirectory": "doc/.vitepress/dist",
+  "cleanUrls": true
 }

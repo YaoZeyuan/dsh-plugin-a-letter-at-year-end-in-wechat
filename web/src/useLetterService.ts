@@ -22,7 +22,7 @@ export function useLetterService() {
     clearTimeout(timer)
     const snapshot = state.value
     if (disposed || operation.value || !snapshot?.running) return
-    if (snapshot.profileLoading || snapshot.validating || rankingActive(snapshot.rank) || snapshot.tasks.some(taskActive)) {
+    if (snapshot.validating || rankingActive(snapshot.rank) || snapshot.tasks.some(taskActive)) {
       timer = setTimeout(() => void refresh(), 1000)
     }
   }

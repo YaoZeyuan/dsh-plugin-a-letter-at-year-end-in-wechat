@@ -75,6 +75,10 @@ a { color: var(--accent); }
 .layout { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(274px, 1fr); gap: 20px; align-items: start; }
 .flow { display: grid; gap: 20px; min-width: 0; }
 .panel { min-width: 0; border: 1px solid var(--line); border-radius: 13px; background: var(--panel); padding: clamp(16px, 2.2vw, 26px); }
+.prepare-dialog { width: min(540px, calc(100% - 32px)); max-height: calc(100% - 32px); color: var(--ink); }
+.prepare-dialog::backdrop { background: rgb(29 44 38 / 48%); }
+.prepare-copy { color: var(--muted); line-height: 1.55; overflow-wrap: anywhere; }
+.prepare-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
 .heading-row { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; margin-bottom: 18px; }
 h2 { font-size: 1.28rem; font-weight: 650; margin: 0; }
 .account-state { color: var(--accent); font-size: 14px; }

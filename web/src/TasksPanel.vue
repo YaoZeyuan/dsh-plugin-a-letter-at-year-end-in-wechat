@@ -5,7 +5,14 @@ import type { TaskSummary } from '../../src/contracts.js'
 import { ROOT, taskActive, type TaskAction } from './api.js'
 import { count, dateTime, kilobytes } from './format.js'
 
-const props = defineProps<{ tasks: readonly TaskSummary[]; verified: boolean; busy: boolean; submitting: boolean; taskId?: string }>()
+const props = defineProps<{
+  tasks: readonly TaskSummary[]
+  verified: boolean
+  busy: boolean
+  submitting: boolean
+  taskId?: string
+  history?: boolean
+}>()
 const emit = defineEmits<{ action: [id: string, action: TaskAction] }>()
 const visible = computed(() => props.taskId ? props.tasks.filter(task => task.id === props.taskId) : props.tasks)
 
@@ -48,18 +55,18 @@ function download(task: TaskSummary) {
 <template>
   <section class="panel tasks" aria-labelledby="tasks-heading">
     <div class="heading-row">
-      <h2 id="tasks-heading">{{ taskId ? '任务详情' : '写信任务' }}</h2>
+      <h2 id="tasks-heading">{{ history ? '历史来信' : taskId ? '任务详情' : '写信任务' }}</h2>
       <RouterLink v-if="taskId" class="text-link" :to="{ name: 'workspace' }">全部任务</RouterLink>
     </div>
     <p v-if="!visible.length" id="no-tasks" class="empty">
-      {{ !taskId ? '导出后，可以在这里生成并打开来信。'
-        : verified ? '当前账号没有这项任务。' : '验证本机账号后可查看这项任务。' }}
+      {{ history ? '这里会显示保存在本机的来信。'
+        : !taskId ? '导出后，可以在这里生成并打开来信。' : '当前账号没有这项任务。' }}
     </p>
     <ol v-else id="task-list" class="task-list">
       <li v-for="task in visible" :key="task.id" class="task">
         <div class="task-heading">
           <h3 data-task-title>
-            <RouterLink v-if="!taskId" :to="{ name: 'task', params: { taskId: task.id } }">
+            <RouterLink v-if="!taskId && !history" :to="{ name: 'task', params: { taskId: task.id } }">
               {{ task.title || '岁末来信' }}
             </RouterLink>
             <template v-else>{{ task.title || '岁末来信' }}</template>
@@ -67,23 +74,23 @@ function download(task: TaskSummary) {
           <span class="task-status" data-task-status :data-status="task.status">{{ labels[task.status] || '处理中' }}</span>
         </div>
         <time class="task-time" data-task-time :datetime="task.createdAt">{{ timestamp(task) }}</time>
-        <template v-if="taskActive(task)">
+        <template v-if="verified && taskActive(task)">
           <p class="task-stage" data-task-stage>{{ progressText(task) }}</p>
           <progress class="progress" data-task-progress aria-label="信函任务进度"
             :max="task.progress?.total || undefined" :value="task.progress?.total ? task.progress.checked : undefined"></progress>
         </template>
-        <p v-if="task.error" class="task-error" data-task-error>{{ task.error }}</p>
+        <p v-if="verified && task.error" class="task-error" data-task-error>{{ task.error }}</p>
         <div class="task-actions">
-          <button v-if="task.hasMaterials && !taskActive(task)" class="button" data-task-write type="button"
+          <button v-if="verified && task.hasMaterials && !taskActive(task)" class="button" data-task-write type="button"
             :disabled="busy" @click="emit('action', task.id, 'write')">{{ writeLabel(task) }}</button>
-          <button v-if="taskActive(task)" class="button quiet" data-task-cancel type="button"
+          <button v-if="verified && taskActive(task)" class="button quiet" data-task-cancel type="button"
             :disabled="submitting" @click="emit('action', task.id, 'cancel')">取消任务</button>
           <template v-if="task.hasLetter">
             <button class="button" data-task-open type="button"
               :disabled="submitting" @click="emit('action', task.id, 'open')">打开来信</button>
             <a class="text-link" data-task-download :href="download(task)" download="来信.html">下载 HTML</a>
           </template>
-          <button v-if="task.hasMaterials" class="button quiet" data-task-folder type="button"
+          <button v-if="verified && task.hasMaterials" class="button quiet" data-task-folder type="button"
             :disabled="submitting" @click="emit('action', task.id, 'folder')">打开任务文件夹</button>
         </div>
       </li>

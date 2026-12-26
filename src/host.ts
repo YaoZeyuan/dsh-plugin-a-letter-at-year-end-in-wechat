@@ -28,6 +28,7 @@ interface Context extends DshModelContext {
 interface Configuration {
   dataDir?: string
   scanLocal?: boolean
+  analyticsOrigin?: string
 }
 
 function requireOwner(request: IncomingMessage, peer?: Peer): void {
@@ -79,7 +80,7 @@ export function apply(ctx: Context, config: Configuration = {}): void {
       dataDir,
       generate: input => generateLetter(ctx, input),
       ...(config.scanLocal === false ? { discover: async () => [] } : {}),
-    }, openLocalFile)
+    }, openLocalFile, config.analyticsOrigin ?? 'https://a-letter-at-year-end.yaozeyuan.online')
     try {
       const unregister = ctx.webServer.register({
         kind: 'prefix', path: PREFIX, auth: 'required', handler: createRoute(app.handle),

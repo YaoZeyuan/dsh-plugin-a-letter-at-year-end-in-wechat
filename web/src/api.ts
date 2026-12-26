@@ -8,12 +8,13 @@ export interface Dates {
 }
 
 export type TaskAction = 'write' | 'cancel' | 'open' | 'folder'
+export const MAX_REQUEST_BYTES = 1024 * 1024
 
 export type Command =
   | { kind: 'start' | 'stop' }
   | { kind: 'sources'; input: Source }
   | { kind: 'discover'; input: { location: string } }
-  | { kind: 'verify'; input: { id: string } }
+  | { kind: 'prepare'; input: { id: string; consent: true; manifestText?: string } }
   | { kind: 'rank'; input: Dates }
   | { kind: 'export'; input: { rankId: string; groupIds: string[] } }
   | { kind: 'task'; id: string; action: TaskAction }
@@ -23,7 +24,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isState(body: unknown): body is LetterState {
-  return isRecord(body) && typeof body.running === 'boolean' && Array.isArray(body.sources) && Array.isArray(body.tasks)
+  return isRecord(body) && typeof body.running === 'boolean' && Array.isArray(body.sources) &&
+    Array.isArray(body.tasks) && Array.isArray(body.savedLetters)
 }
 
 async function request(path: string, options: RequestInit): Promise<LetterState> {
@@ -50,10 +52,14 @@ export function postCommand(command: Command, signal: AbortSignal) {
   let path = '/' + command.kind
   if (command.kind === 'task') path = '/tasks/' + encodeURIComponent(command.id) + '/' + command.action
   if (command.kind === 'discover') path = '/sources/discover'
+  const body = JSON.stringify('input' in command ? command.input : {})
+  if (command.kind === 'prepare' && new Blob([body]).size > MAX_REQUEST_BYTES) {
+    throw new Error('读取配置文件过大，请选择较小的 JSON 文件')
+  }
   return request(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Year-End-Letter': '1' },
-    body: JSON.stringify('input' in command ? command.input : {}),
+    body,
     signal,
   })
 }

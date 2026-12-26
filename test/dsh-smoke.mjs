@@ -21,7 +21,7 @@ const start = format.format(fixture.bounds.start)
 const end = format.format(fixture.bounds.end - 1)
 const signal = AbortSignal.timeout(180_000)
 
-async function request(path, body) {
+async function request(path, body, { denied = false } = {}) {
   const cookie = process.env.YEAR_END_LETTER_SMOKE_COOKIE
   const headers = cookie ? { Cookie: cookie } : {}
   const response = await fetch(new URL(base + path, url), body === undefined ? { signal, headers } : {
@@ -29,6 +29,10 @@ async function request(path, body) {
     body: JSON.stringify(body),
   })
   const text = await response.text()
+  if (denied) {
+    assert.ok(response.status >= 400 && response.status < 500, path + ' 应拒绝未授权请求，实际 HTTP ' + response.status)
+    return
+  }
   assert.ok(response.ok, path + ' ' + response.status + ' ' + text)
   return response.headers.get('content-type')?.includes('json') ? JSON.parse(text) : text
 }
@@ -41,6 +45,12 @@ async function watch(check, label) {
     if (result && ['completed', 'ready'].includes(result.status)) return result
     await delay(250, undefined, { signal })
   }
+}
+
+const expectedAnalyticsOrigin = process.env.YEAR_END_LETTER_EXPECTED_ANALYTICS_ORIGIN
+if (expectedAnalyticsOrigin) {
+  const analytics = await request('/api/analytics')
+  assert.equal(analytics.origin, expectedAnalyticsOrigin)
 }
 
 const page = await request('/')
@@ -56,8 +66,13 @@ assert.equal((await request('/api/start', {})).running, true)
 const added = await request('/api/sources/discover', { location: dataLocation })
 assert.equal(added.sources.length, 1)
 assert.equal(added.sources[0].account, fixture.source.account)
+assert.equal(added.sources[0].label, fixture.source.account, '授权前只展示发现的账号信息')
 assert.equal(added.verified, undefined)
-assert.equal((await request('/api/verify', { id: added.selectedId })).verified.id, added.selectedId)
+await request('/api/prepare', { id: added.selectedId }, { denied: true })
+await request('/api/rank', { start, end }, { denied: true })
+const prepared = await request('/api/prepare', { id: added.selectedId, consent: true })
+assert.equal(prepared.verified.id, added.selectedId)
+assert.equal(prepared.sources[0].label, '合成账号')
 await request('/api/rank', { start, end })
 const rank = await watch(state => state.rank, '统计群聊发言失败')
 assert.ok(rank.groups.length > 0)
@@ -78,6 +93,25 @@ const completed = await watch(state => state.tasks.find(task => task.id === id),
 assert.equal(completed.hasLetter, true)
 const markup = await request('/letters/' + id)
 assert.match(markup, /<!DOCTYPE html>[\s\S]+<h1>岁末来信<\/h1>/u)
+const stopped = await request('/api/stop', {})
+assert.equal(stopped.running, false)
+assert.equal(stopped.verified, undefined)
+assert.ok(stopped.savedLetters.some(letter => letter.id === id), '停服后仍可列出已生成来信')
+assert.equal(await request('/letters/' + id), markup, '停服后可直接读取静态来信')
+if (process.env.YEAR_END_LETTER_SMOKE_COOKIE) {
+  const withoutOwner = await fetch(new URL(base + '/letters/' + id, url), { signal, redirect: 'manual' })
+  assert.ok(withoutOwner.status >= 300 && withoutOwner.status < 500, '已生成来信仍需通过 DSH 本机所有者会话访问')
+}
 if (process.argv.includes('--open')) await request('/api/tasks/' + id + '/open', {})
+
+const restarted = await request('/api/start', {})
+assert.equal(restarted.running, true)
+assert.equal(restarted.verified, undefined)
+assert.ok(restarted.savedLetters.some(letter => letter.id === id))
+await request('/api/rank', { start, end }, { denied: true })
+assert.equal((await request('/api/prepare', { id: added.selectedId, consent: true })).verified.id, added.selectedId)
+await request('/api/stop', {})
+
 console.log(JSON.stringify({ fixture: root, groups: rank.groups.length, shards: rank.progress.total, taskId: id,
-  letter: new URL(base + '/letters/' + id, url).href, opened: process.argv.includes('--open') }))
+  letter: new URL(base + '/letters/' + id, url).href, opened: process.argv.includes('--open'),
+  consentRequired: true, letterReadableAfterStop: true, reauthorizationAfterRestart: true }))

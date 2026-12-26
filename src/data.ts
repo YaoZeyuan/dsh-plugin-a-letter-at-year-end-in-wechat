@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join } from 'node:path'
 import { readLocalAccountProfile, runAnnualPreview, verifyLocalSource } from '../reader/dist/exports/annual-preview.js'
 import { runAnnualExport, type AnnualSession, type AnnualWorkerMessage } from '../reader/dist/exports/annual-export-worker.js'
 import { ReaderError } from '../reader/dist/shared/input.js'
-import type { AnnualBounds, ExportProgress, RankGroup, RankProgress, Source } from './contracts.js'
+import type { AnnualBounds, ExportProgress, RankGroup, RankProgress, ReadSource } from './contracts.js'
 
 export interface VerifySourceOptions {
   signal?: AbortSignal
@@ -29,7 +29,7 @@ function localPath(value: unknown, label: string) {
   return value
 }
 
-function checkedSource(source: Source): Source {
+function checkedSource(source: ReadSource): ReadSource {
   if (typeof source?.account !== 'string' || !/^[\w.-]{1,128}$/.test(source.account)) {
     throw new ReaderError(422, '请填写有效的本机微信账号标识')
   }
@@ -37,6 +37,7 @@ function checkedSource(source: Source): Source {
     account: source.account,
     databasePath: localPath(source.databasePath, '数据库目录'),
     ...(source.manifestPath ? { manifestPath: localPath(source.manifestPath, '读取清单') } : {}),
+    ...(source.manifestBytes ? { manifestBytes: source.manifestBytes } : {}),
   }
 }
 
@@ -58,15 +59,15 @@ async function ensureAbsent(path: string) {
   throw new ReaderError(409, '聊天记录文件夹已存在')
 }
 
-export async function verifySource(source: Source, { signal = new AbortController().signal }: VerifySourceOptions = {}) {
+export async function verifySource(source: ReadSource, { signal = new AbortController().signal }: VerifySourceOptions = {}) {
   return verifyLocalSource(checkedSource(source), signal)
 }
 
-export async function readProfile(source: Source, { signal = new AbortController().signal }: VerifySourceOptions = {}) {
+export async function readProfile(source: ReadSource, { signal = new AbortController().signal }: VerifySourceOptions = {}) {
   return readLocalAccountProfile(checkedSource(source), signal)
 }
 
-export async function rankGroups(source: Source, bounds: AnnualBounds, {
+export async function rankGroups(source: ReadSource, bounds: AnnualBounds, {
   signal = new AbortController().signal, onProgress = () => {},
 }: RankOptions = {}): Promise<RankGroup[]> {
   const result = await runAnnualPreview(checkedSource(source), checkedBounds(bounds), onProgress, signal)
@@ -88,7 +89,7 @@ function exportProgress(message: ExportUpdate): ExportProgress {
   }
 }
 
-export async function exportGroups(source: Source, bounds: AnnualBounds, groups: readonly RankGroup[], target: string, {
+export async function exportGroups(source: ReadSource, bounds: AnnualBounds, groups: readonly RankGroup[], target: string, {
   signal = new AbortController().signal, onProgress = () => {},
 }: ExportOptions = {}) {
   const credentials = checkedSource(source)

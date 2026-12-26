@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import AccountChoices from './AccountChoices.vue'
-import { rankingActive, taskActive, type TaskAction } from './api.js'
+import { MAX_REQUEST_BYTES, rankingActive, taskActive, type TaskAction } from './api.js'
 import BootPanel from './BootPanel.vue'
 import { errorText } from './format.js'
 import RankingPanel from './RankingPanel.vue'
+import TasksPanel from './TasksPanel.vue'
 import { useDirectoryPicker } from './useDirectoryPicker.js'
 import { useLetterService } from './useLetterService.js'
 
@@ -17,6 +18,13 @@ const sourceForm = reactive({ account: '', databasePath: '', manifestPath: '' })
 const details = ref<HTMLDetailsElement>()
 const chosenAccount = ref('')
 const accountChanged = ref(false)
+const prepareDialog = ref<HTMLDialogElement>()
+const manifestInput = ref<HTMLInputElement>()
+const chooseManifestButton = ref<HTMLButtonElement>()
+const prepareId = ref('')
+const prepareNeedsFile = ref(false)
+let prepareSequence = 0
+const prepareAccount = computed(() => state.value?.sources.find(source => source.id === prepareId.value))
 
 const hasActiveTask = computed(() => state.value?.tasks.some(taskActive) ?? false)
 const accountBusy = computed(() => picking.value || !!operation.value || !!state.value?.validating || hasActiveTask.value)
@@ -26,8 +34,8 @@ const verified = computed(() => {
   return !accountChanged.value && candidate?.id === chosenAccount.value ? candidate : undefined
 })
 const accountStatus = computed(() => {
-  if (operation.value === 'verify' || state.value?.validating) return '正在验证读取'
-  return verified.value ? '验证通过' : ''
+  if (operation.value === 'prepare' || state.value?.validating) return '正在准备读取'
+  return verified.value ? '已准备读取' : ''
 })
 const bootStatus = computed(() => operation.value === 'start' ? '正在启动服务'
   : state.value ? '本机服务未启动' : '正在检查服务状态')
@@ -53,10 +61,59 @@ async function stop() {
   if (await act({ kind: 'stop' })) await router.replace({ name: 'boot' })
 }
 
-async function verify() {
+function beginPrepare() {
+  const dialog = prepareDialog.value
+  if (!dialog || dialog.open || accountBusy.value || !chosenAccount.value) return
+  error.value = ''
+  prepareId.value = chosenAccount.value
+  prepareNeedsFile.value = false
+  prepareSequence++
+  dialog.showModal()
+}
+
+function resetPrepare() {
+  if (prepareDialog.value?.open) return
+  prepareId.value = ''
+  error.value = ''
+  if (manifestInput.value) manifestInput.value.value = ''
+}
+
+async function prepare(manifestText?: string) {
+  const id = prepareId.value
+  if (!id || !prepareAccount.value || accountBusy.value) return
   accountChanged.value = true
-  const result = await act({ kind: 'verify', input: { id: chosenAccount.value } })
-  if (result) accountChanged.value = false
+  const result = await act({
+    kind: 'prepare',
+    input: { id, consent: true, ...(manifestText === undefined ? {} : { manifestText }) },
+  })
+  if (!result || prepareId.value !== id) return
+  if (result.prepareFileRequired) {
+    prepareNeedsFile.value = true
+    await nextTick()
+    chooseManifestButton.value?.focus()
+    return
+  }
+  if (result.verified?.id !== id) return
+  accountChanged.value = false
+  prepareDialog.value?.close()
+}
+
+async function prepareFromFile(event: Event) {
+  const input = event.currentTarget as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || !prepareNeedsFile.value || !prepareId.value || accountBusy.value) return
+  const sequence = prepareSequence
+  if (file.size >= MAX_REQUEST_BYTES) {
+    error.value = '读取配置文件过大，请选择较小的 JSON 文件'
+    return
+  }
+  try {
+    const text = await file.text()
+    if (prepareDialog.value?.open && prepareSequence === sequence) await prepare(text)
+  } catch {
+    if (prepareDialog.value?.open && prepareSequence === sequence) error.value = '无法读取所选择的配置文件'
+  }
 }
 
 async function addSource() {
@@ -120,10 +177,14 @@ function onTaskAction(id: string, action: TaskAction) {
       <button v-if="state?.running" id="stop" class="button quiet" type="button"
         :disabled="!!operation || picking" @click="stop">停止服务</button>
     </header>
-    <p v-if="error" id="page-error" class="notice error" role="alert">{{ error }}</p>
+    <p v-if="error && !prepareId" id="page-error" class="notice error" role="alert">{{ error }}</p>
     <RouterView v-slot="{ Component }">
-      <component v-if="!state?.running" :is="route.name === 'boot' ? Component : BootPanel" :status="bootStatus"
-        :disabled="!state || !!operation" @start="act({ kind: 'start' })" />
+      <template v-if="!state?.running">
+        <component :is="route.name === 'boot' ? Component : BootPanel" :status="bootStatus"
+          :disabled="!state || !!operation" @start="act({ kind: 'start' })" />
+        <TasksPanel v-if="state?.savedLetters.length" :tasks="state.savedLetters" :verified="false" :history="true"
+          :busy="false" :submitting="!!operation" @action="onTaskAction" />
+      </template>
       <div v-else-if="route.name !== 'boot'" id="workspace">
         <header class="page-heading">
           <div>
@@ -139,10 +200,10 @@ function onTaskAction(id: string, action: TaskAction) {
                 <h2 id="account-heading">微信账号</h2>
                 <span v-if="accountStatus" id="account-status" class="account-state" role="status">{{ accountStatus }}</span>
               </div>
-              <form id="verify-form" class="inline-form" @submit.prevent="verify">
+              <form id="verify-form" class="inline-form" @submit.prevent="beginPrepare">
                 <AccountChoices v-model="chosenAccount" :sources="state.sources" :disabled="accountBusy"
                   @update:model-value="accountChanged = true" />
-                <button id="verify" class="button" type="submit" :disabled="accountBusy || !chosenAccount">验证读取</button>
+                <button id="verify" class="button" type="submit" :disabled="accountBusy || !chosenAccount">准备读取数据</button>
               </form>
               <div v-if="embedded" class="source-picker">
                 <button class="button quiet" type="button" aria-describedby="source-picker-hint"
@@ -176,10 +237,36 @@ function onTaskAction(id: string, action: TaskAction) {
               @rank="act({ kind: 'rank', input: $event })" @export="exportGroups"
               @error="error = $event" />
           </div>
-          <component :is="Component" :tasks="verified ? state.tasks : []" :verified="!!verified" :busy="busy"
+          <component :is="Component" :tasks="verified ? state.tasks : state.savedLetters"
+            :verified="!!verified" :history="!verified" :busy="busy"
             :submitting="!!operation" @action="onTaskAction" />
         </div>
       </div>
     </RouterView>
+    <dialog ref="prepareDialog" class="panel prepare-dialog" aria-labelledby="prepare-heading" aria-describedby="prepare-copy"
+      @close="resetPrepare" @cancel="operation && $event.preventDefault()">
+      <h2 id="prepare-heading">{{ prepareNeedsFile ? '选择已有授权读取配置' : '授权读取微信聊天记录' }}</h2>
+      <div id="prepare-copy" class="prepare-copy">
+        <template v-if="prepareNeedsFile">
+          <p>请为 <strong>{{ prepareAccount?.label }}</strong> 选择你已有的授权读取配置 JSON 文件。</p>
+        </template>
+        <template v-else>
+          <p>准备后，岁末来信可以读取 <strong>{{ prepareAccount?.label }}</strong> 的本机微信聊天记录。</p>
+          <p>如果使用已有的授权配置，插件只读取一次其中的密钥，并将本次会话使用的密钥保留在内存。停止服务或重启电脑后，这份内存副本会消失。再次读取时需要重新授权。</p>
+          <p>只有点击生成来信后，岁末来信才会将导出的聊天内容交给 DSH 当前模型。使用远程模型时，内容会发送至其服务商。</p>
+        </template>
+      </div>
+      <input id="prepare-file" ref="manifestInput" type="file" accept=".json,application/json" aria-label="已有授权读取配置 JSON"
+        hidden @change="prepareFromFile">
+      <p v-if="error" class="notice error" role="alert">{{ error }}</p>
+      <div class="prepare-actions">
+        <button class="button quiet" type="button" autofocus :disabled="!!operation" @click="prepareDialog?.close()">取消</button>
+        <button v-if="prepareNeedsFile" ref="chooseManifestButton" class="button" type="button" :disabled="!!operation"
+          @click="manifestInput?.click()">{{ operation === 'prepare' ? '正在准备读取' : '选择配置文件' }}</button>
+        <button v-else class="button" type="button" :disabled="!!operation" @click="prepare()">
+          {{ operation === 'prepare' ? '正在准备读取' : '同意并准备' }}
+        </button>
+      </div>
+    </dialog>
   </main>
 </template>

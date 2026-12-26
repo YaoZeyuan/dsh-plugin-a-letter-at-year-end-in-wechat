@@ -11,6 +11,7 @@ type Pending = {
 export function openSessionLane(input: AnnualWorkerInput): SessionLane {
   const workerData: SessionWorkerInput = {
     account: input.account, databasePath: input.databasePath, manifestPath: input.manifestPath,
+    manifestBytes: input.manifestBytes,
   }
   const env = Object.fromEntries(Object.entries(process.env)
     .filter(([name]) => !/^WECHAT_BOT_/i.test(name) && name.toUpperCase() !== 'NODE_OPTIONS'))

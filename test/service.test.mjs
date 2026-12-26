@@ -13,42 +13,64 @@ test('Beijing end date includes the whole day and rejects invalid calendar dates
   assert.throws(() => dateBounds('2025-03-01', '2025-02-28'), { status: 422 })
 })
 
-test('account choices show known profiles before verification and keep them across restarts', async t => {
+test('profiles and read configuration are loaded only after consent and cached metadata survives restart', async t => {
   const dataDir = await mkdtemp(join(tmpdir(), 'year-end-letter-profiles-'))
   t.after(() => rm(dataDir, { recursive: true, force: true }))
-  const sources = ['first', 'second', 'unreadable'].map((account, index) => ({
+  const sources = ['first', 'second'].map((account, index) => ({
     id: '20000000-0000-0000-0000-00000000000' + index,
     account, label: account, databasePath: join(dataDir, account),
   }))
+  const manifestPath = join(dataDir, 'authorized-fixture.json')
+  const manifestText = '{"test":"synthetic-only"}'
+  await writeFile(manifestPath, manifestText)
   const avatarUrl = 'https://wx.qlogo.cn/fixture-avatar'
+  let preparedBytes
+  let calls = 0
   const backend = {
-    async readProfile(source) {
-      if (source.account === 'unreadable') throw new Error('未准备联系人资料')
-      return source.account === 'first' ? { label: '合成昵称', avatarUrl }
-        : { label: '另一位', avatarUrl: 'https://example.com/not-a-wechat-avatar' }
+    async verifySource(source) {
+      calls++
+      assert.equal(source.manifestPath, undefined)
+      preparedBytes = source.manifestBytes
+      assert.equal(preparedBytes?.toString('utf8'), manifestText)
+      return { label: '合成昵称', avatarUrl }
     },
-    async verifySource() { return { label: '更新后的昵称', avatarUrl } },
+    async rankGroups(source) {
+      assert.equal(source.manifestBytes?.toString('utf8'), manifestText)
+      return []
+    },
   }
   const options = { dataDir, generate: async () => '', discover: async () => sources }
   const service = new LetterService({ ...options, backend })
   const started = await service.change('start')
-  assert.equal(started.profileLoading, true)
   assert.equal(started.verified, undefined)
-  for (let attempt = 0; attempt < 100 && service.state().profileLoading; attempt++) await delay(10)
-  const listed = service.state()
-  assert.equal(listed.profileLoading, false)
-  assert.deepEqual(listed.sources.map(({ label, avatarUrl }) => [label, avatarUrl]), [
-    ['合成昵称', avatarUrl], ['另一位', undefined], ['unreadable', undefined],
-  ])
-  assert.equal(listed.verified, undefined)
-  await service.change('verify', { id: sources[0].id })
-  assert.equal(service.state().sources[0].label, '更新后的昵称')
+  const registered = await service.change('sources', { ...sources[0], manifestPath })
+  assert.equal(registered.selectedId, sources[0].id)
+  await assert.rejects(service.change('prepare', { id: sources[0].id }), { status: 403 })
+  await assert.rejects(service.change('verify', { id: sources[0].id }), { status: 403 })
+  assert.equal(calls, 0)
+  const authorized = await service.change('prepare', { id: sources[0].id, consent: true })
+  assert.equal(authorized.verified?.id, sources[0].id)
+  assert.equal(authorized.sources[0].label, '合成昵称')
+  assert.equal(authorized.sources[0].avatarUrl, avatarUrl)
+  assert.equal(JSON.stringify(authorized).includes('synthetic-only'), false)
+  await rm(manifestPath)
+  await service.change('rank', { start: '2026-01-01', end: '2026-12-31' })
+  await delay(20)
+  assert.equal(service.state().rank.status, 'completed')
   await service.change('stop')
+  assert.ok(preparedBytes.every(byte => byte === 0), 'the service-owned credential buffer was cleared')
 
-  const restarted = new LetterService({ ...options, backend: {} })
+  const restarted = new LetterService({ ...options, backend })
   assert.deepEqual((await restarted.change('start')).sources.map(source => [source.label, source.avatarUrl]), [
-    ['更新后的昵称', avatarUrl], ['另一位', undefined], ['unreadable', undefined],
+    ['合成昵称', avatarUrl], ['second', undefined],
   ])
+  assert.equal(calls, 1)
+  await assert.rejects(restarted.change('rank', { start: '2026-01-01', end: '2026-12-31' }), { status: 409 })
+  assert.equal((await restarted.change('prepare', { id: sources[0].id, consent: true })).prepareFileRequired, true)
+  assert.equal(calls, 1)
+  const fromPicker = await restarted.change('prepare', { id: sources[0].id, consent: true, manifestText })
+  assert.equal(fromPicker.verified?.id, sources[0].id)
+  assert.doesNotMatch(await readFile(join(dataDir, 'sources.json'), 'utf8'), /synthetic-only/)
   await restarted.change('stop')
 })
 
@@ -104,7 +126,7 @@ test('the task keeps its TXT on retry and stays scoped to the verified account a
   await service.change('start')
   const first = await service.change('sources', { account: 'first', databasePath: dataDir })
   const firstId = first.selectedId
-  await service.change('verify', { id: firstId })
+  await service.change('prepare', { id: firstId, consent: true })
   await service.change('rank', { start: '2026-01-01', end: '2026-12-31' })
   const rank = await waitFor(() => service.state().rank, 'completed')
   await service.change('export', { rankId: rank.id, groupIds: rank.groups.map(group => group.id) })
@@ -118,12 +140,19 @@ test('the task keeps its TXT on retry and stays scoped to the verified account a
   assert.match(html, /愿你记住这段对话/u)
   assert.doesNotMatch(html, /<script>/u)
   await service.change('stop')
+  assert.equal(service.state().savedLetters[0]?.id, task.id)
+  assert.equal(await readFile(await service.artifact(task.id, 'letter'), 'utf8'), html)
+  await assert.rejects(service.artifact(task.id, 'folder'), { status: 409 })
+  const cold = new LetterService({ dataDir, generate, backend, discover: async () => [] })
+  await cold.loadHistory()
+  assert.equal(cold.state().savedLetters[0]?.id, task.id)
+  assert.equal(await readFile(await cold.artifact(task.id, 'letter'), 'utf8'), html)
   await service.change('start')
   const other = await service.change('sources', { account: 'second', databasePath: dataDir })
-  await service.change('verify', { id: other.selectedId })
+  await service.change('prepare', { id: other.selectedId, consent: true })
   assert.equal(service.state().tasks.length, 0)
-  await assert.rejects(service.artifact(task.id, 'letter'), { status: 404 })
-  await service.change('verify', { id: firstId })
+  await assert.rejects(service.artifact(task.id, 'folder'), { status: 404 })
+  await service.change('prepare', { id: firstId, consent: true })
   assert.equal(await readFile(await service.artifact(task.id, 'letter'), 'utf8'), html)
   await service.change('stop')
 })

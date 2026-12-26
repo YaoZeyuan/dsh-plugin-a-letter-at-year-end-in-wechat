@@ -41,7 +41,7 @@ export type SessionLane = {
   close(force: boolean): Promise<void>
 }
 
-export type SessionWorkerInput = Pick<AnnualWorkerInput, 'account' | 'databasePath' | 'manifestPath'>
+export type SessionWorkerInput = Pick<AnnualWorkerInput, 'account' | 'databasePath' | 'manifestPath' | 'manifestBytes'>
 export type SessionRequest = { type: 'run'; id: number; work: SessionWork } | { type: 'close' }
   | { type: 'init'; input: SessionWorkerInput }
 export type SessionReply = { type: 'event'; id: number; event: SessionEvent }
@@ -302,12 +302,14 @@ if (process.argv[2] === '--annual-session-io' && process.connected && process.se
   })
   process.on('message', async (request: SessionRequest) => {
     if (request.type === 'init') {
-      const { account, databasePath, manifestPath } = request.input
+      const { account, databasePath, manifestPath, manifestBytes } = request.input
       try {
-        lane = localSessionLane(new SqlcipherReader(account, databasePath, manifestPath))
+        lane = localSessionLane(new SqlcipherReader(account, databasePath, manifestBytes ?? manifestPath))
       } catch (error) {
         report({ type: 'error', message: message(error) })
         process.disconnect?.()
+      } finally {
+        manifestBytes?.fill(0)
       }
       return
     }

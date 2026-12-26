@@ -5,6 +5,10 @@ export interface Source {
   manifestPath?: string
 }
 
+export interface ReadSource extends Source {
+  manifestBytes?: Uint8Array
+}
+
 export interface AccountSummary {
   id: string
   account: string
@@ -83,11 +87,12 @@ export interface Task extends TaskSummary {
 
 export interface LetterState {
   running: boolean
-  profileLoading: boolean
   sources: AccountSummary[]
   selectedId?: string
   verified?: Pick<AccountSummary, 'id' | 'label'>
   validating: boolean
   rank?: RankJob
   tasks: TaskSummary[]
+  savedLetters: TaskSummary[]
+  prepareFileRequired?: true
 }

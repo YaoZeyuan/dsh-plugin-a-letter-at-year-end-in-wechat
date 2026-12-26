@@ -1,17 +1,18 @@
 import { randomUUID } from 'node:crypto'
-import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, normalize } from 'node:path'
 import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
 import { renderLetter } from './letter-html.js'
 import { discoverSources, discoverSourcesAt } from './local-sources.js'
 import type {
-  AccountProfile, AnnualBounds, ExportProgress, LetterInput, LetterState, RankGroup, RankJob, RankProgress, Source,
+  AccountProfile, AnnualBounds, ExportProgress, LetterInput, LetterState, RankGroup, RankJob, RankProgress, ReadSource, Source,
   StoredSource, Task, TaskSummary,
 } from './contracts.js'
 
 export const MATERIALS = '聊天记录'
 export const LETTER = '来信.html'
+const manifestLimit = 4 * 1024 * 1024
 export const isId = (value: unknown): value is string =>
   typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(value)
 
@@ -38,6 +39,32 @@ function sourceValues(input: Record<string, unknown>): Source {
 function sourcePathKey(path: string): string {
   const normalized = normalize(path)
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+function sameSource(left: Source, right: Source): boolean {
+  return left.account === right.account && sourcePathKey(left.databasePath) === sourcePathKey(right.databasePath)
+}
+
+async function readManifest(path: string, signal: AbortSignal): Promise<Buffer> {
+  if (!isAbsolute(path) || /^[/\\]{2}/u.test(path)) fail(422, '请选择本机已有的读取清单')
+  signal.throwIfAborted()
+  const handle = await open(path, 'r')
+  try {
+    const info = await handle.stat()
+    if (!info.isFile() || info.size < 1 || info.size > manifestLimit) fail(422, '读取清单文件大小无效')
+    const bytes = Buffer.alloc(info.size + 1)
+    try {
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
+      signal.throwIfAborted()
+      if (bytesRead !== info.size) fail(422, '读取清单在读取期间发生了变化，请重试')
+      return bytes.subarray(0, bytesRead)
+    } catch (error) {
+      bytes.fill(0)
+      throw error
+    }
+  } finally {
+    await handle.close()
+  }
 }
 
 function accountProfile(value: unknown): AccountProfile | undefined {
@@ -146,10 +173,9 @@ interface WorkOptions<Progress> {
 }
 
 interface Backend {
-  verifySource(source: Source, options: { signal: AbortSignal }): Promise<AccountProfile>
-  readProfile?(source: Source, options: { signal: AbortSignal }): Promise<AccountProfile | undefined>
-  rankGroups(source: Source, bounds: AnnualBounds, options: WorkOptions<RankProgress>): Promise<RankGroup[]>
-  exportGroups(source: Source, bounds: AnnualBounds, groups: RankGroup[], target: string,
+  verifySource(source: ReadSource, options: { signal: AbortSignal }): Promise<AccountProfile>
+  rankGroups(source: ReadSource, bounds: AnnualBounds, options: WorkOptions<RankProgress>): Promise<RankGroup[]>
+  exportGroups(source: ReadSource, bounds: AnnualBounds, groups: RankGroup[], target: string,
     options: WorkOptions<ExportProgress>): Promise<unknown>
 }
 
@@ -175,13 +201,12 @@ export class LetterService {
   #discovered: StoredSource[] = []
   #sources: StoredSource[] = []
   #profiles = new Map<string, AccountProfile>()
-  #profileScan?: AbortController
-  #profilePending = 0
-  #profileLookups = Promise.resolve()
   #profileWrites = Promise.resolve()
   #tasks = new Map<string, Task>()
   #selected: string | undefined
   #verified: LetterState['verified']
+  #prepared?: ReadSource & { id: string }
+  #preparing?: AbortController
   #rank: RankJob | undefined
   #running = false
   #validating = false
@@ -240,26 +265,14 @@ export class LetterService {
     ).catch(() => {})
   }
 
-  #queueProfiles(sources: StoredSource[]) {
-    const signal = this.#profileScan?.signal
-    const { readProfile } = this.#backend
-    if (!signal || !readProfile) return
-    for (const source of sources) {
-      if (this.#profiles.has(source.id)) continue
-      this.#profilePending++
-      this.#profileLookups = this.#profileLookups.then(async () => {
-        if (signal.aborted || this.#profiles.has(source.id)) return
-        const profile = await readProfile(source, { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) })
-        if (!signal.aborted && !this.#profiles.has(source.id)) this.#rememberProfile(source, profile)
-      }).catch(() => {}).finally(() => {
-        if (this.#profileScan?.signal === signal) this.#profilePending--
-      })
-    }
+  #clearPreparation() {
+    this.#prepared?.manifestBytes?.fill(0)
+    this.#prepared = this.#verified = this.#rank = undefined
   }
 
   #source() {
-    const source = this.#accounts().find(item => item.id === this.#selected)
-    if (!source || this.#verified?.id !== source.id) fail(409, '请先验证当前读取账号')
+    const source = this.#prepared
+    if (!source || source.id !== this.#selected) fail(409, '请先授权并准备读取当前账号')
     return source
   }
 
@@ -277,19 +290,44 @@ export class LetterService {
 
   state(): LetterState {
     const verified = this.#verified
-    const tasks = verified ? [...this.#tasks.values()]
-      .filter(task => task.sourceId === verified.id)
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    const sorted = [...this.#tasks.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    const tasks = sorted.filter(task => task.sourceId === verified?.id)
       .map(({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt }) =>
-        ({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt })) : []
+        ({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt }))
+    const savedLetters = sorted.filter(task => task.hasLetter).map(({ id, title, createdAt }): TaskSummary =>
+      ({ id, title, status: 'completed', hasLetter: true, hasMaterials: false, createdAt }))
     return {
       running: this.#running,
-      profileLoading: this.#profilePending > 0,
       sources: this.#running ? this.#accounts().map(({ id, account, label }) => ({
         id, account, label, ...this.#profiles.get(id),
       })) : [],
-      selectedId: this.#selected, verified, validating: this.#validating, rank: this.#rank, tasks,
+      selectedId: this.#selected, verified, validating: this.#validating, rank: this.#rank, tasks, savedLetters,
     }
+  }
+
+  async loadHistory(repair = false) {
+    const tasks = new Map<string, Task>()
+    const entries = await readdir(join(this.#root, 'tasks'), { withFileTypes: true }).catch(error => {
+      if (!repair && errorCode(error) === 'ENOENT') return []
+      throw error
+    })
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !isId(entry.name)) continue
+      const saved = await readJson(join(this.#folder(entry.name), 'task.json'), undefined).catch(() => undefined)
+      const task = readTask(saved, entry.name)
+      if (!task) continue
+      if (repair) task.hasMaterials = await fileExists(join(this.#folder(task.id), MATERIALS, '导出索引.txt'))
+      task.hasLetter = await fileExists(join(this.#folder(task.id), LETTER))
+      if (repair && (task.status === 'exporting' || task.status === 'writing')) {
+        task.status = 'failed'
+        task.error = '服务上次退出时任务尚未完成'
+        task.stage = undefined
+        task.progress = undefined
+        await this.#saveTask(task)
+      }
+      tasks.set(task.id, task)
+    }
+    this.#tasks = tasks
   }
 
   async #start() {
@@ -300,40 +338,19 @@ export class LetterService {
     this.#sources = sources.map(readStoredSource).filter(source => source !== undefined)
     this.#discovered = await this.#discover()
     await this.#loadProfiles()
-    this.#tasks.clear()
-    const entries = await readdir(join(this.#root, 'tasks'), { withFileTypes: true })
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !isId(entry.name)) continue
-      const saved = await readJson(join(this.#folder(entry.name), 'task.json'), undefined).catch(() => undefined)
-      const task = readTask(saved, entry.name)
-      if (!task) continue
-      task.hasMaterials = await fileExists(join(this.#folder(task.id), MATERIALS, '导出索引.txt'))
-      task.hasLetter = await fileExists(join(this.#folder(task.id), LETTER))
-      if (task.status === 'exporting' || task.status === 'writing') {
-        task.status = 'failed'
-        task.error = '服务上次退出时任务尚未完成'
-        task.stage = undefined
-        task.progress = undefined
-        await this.#saveTask(task)
-      }
-      this.#tasks.set(task.id, task)
-    }
+    await this.loadHistory(true)
     this.#running = true
-    this.#profileScan = new AbortController()
-    this.#queueProfiles(this.#accounts())
   }
 
   async #stop() {
-    this.#profileScan?.abort()
-    this.#profileScan = undefined
-    this.#profilePending = 0
     const active = this.#active
     if (active) {
       active.controller.abort()
       await active.done
     }
     this.#running = false
-    this.#selected = this.#rank = this.#verified = undefined
+    this.#clearPreparation()
+    this.#selected = undefined
     await this.#profileWrites
   }
 
@@ -351,8 +368,7 @@ export class LetterService {
       this.#sources = sources
     }
     this.#selected = source.id
-    this.#verified = this.#rank = undefined
-    this.#queueProfiles([source])
+    this.#clearPreparation()
   }
 
   async #discoverAt(input: Record<string, unknown>): Promise<void> {
@@ -378,32 +394,56 @@ export class LetterService {
     const firstPath = sourcePathKey(detected[0].databasePath)
     const matching = this.#sources.filter(source => sourcePathKey(source.databasePath) === firstPath)
     this.#selected = (matching.find(source => source.id === this.#selected) ?? matching[0]).id
-    if (this.#verified?.id !== this.#selected) this.#verified = this.#rank = undefined
-    const paths = new Set(detected.map(source => sourcePathKey(source.databasePath)))
-    this.#queueProfiles(this.#sources.filter(source => paths.has(sourcePathKey(source.databasePath))))
+    if (this.#verified?.id !== this.#selected) this.#clearPreparation()
   }
 
-  async #verify(id: unknown): Promise<void> {
+  async #prepare(input: Record<string, unknown>): Promise<LetterState> {
+    if (input.consent !== true) fail(403, '请先确认本次微信资料读取授权')
+    const source = this.#accounts().find(item => item.id === input.id)
+    if (!source) fail(404, '请先添加该账号的本机资料')
+    const manual = input.manifestText !== undefined
+    if (manual && (typeof input.manifestText !== 'string' || !input.manifestText.trim()
+        || Buffer.byteLength(input.manifestText) > manifestLimit)) fail(422, '请选择有效的读取清单 JSON')
     if (this.#active?.kind === 'rank') {
       const active = this.#active
       active.controller.abort()
       await active.done
     }
     this.#idle()
-    const source = this.#accounts().find(item => item.id === id)
-    if (!source) fail(404, '请先添加该账号的本机资料')
     this.#selected = source.id
-    this.#verified = this.#rank = undefined
+    this.#clearPreparation()
+    const controller = new AbortController()
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
+    this.#preparing = controller
     this.#validating = true
+    let bytes: Buffer | undefined
     try {
-      const verified = await this.#backend.verifySource(source, { signal: AbortSignal.timeout(30_000) })
+      if (typeof input.manifestText === 'string') bytes = Buffer.from(input.manifestText, 'utf8')
+      else {
+        const path = source.manifestPath ?? this.#sources.find(item => item.manifestPath && sameSource(item, source))?.manifestPath
+        if (path) bytes = await readManifest(path, signal)
+      }
+      signal.throwIfAborted()
+      const prepared = { id: source.id, account: source.account, databasePath: source.databasePath, manifestBytes: bytes }
+      const verified = await this.#backend.verifySource(prepared, { signal })
+      signal.throwIfAborted()
       this.#rememberProfile(source, verified)
       this.#verified = { id: source.id, label: this.#profiles.get(source.id)?.label || verified.label || source.label }
+      this.#prepared = prepared
+      bytes = undefined
     } catch (error) {
-      fail(422, message(error, '无法读取该账号的本机资料'))
+      if (signal.aborted) fail(409, '本次读取准备已取消或超时，请重新授权')
+      if (!manual) {
+        this.#validating = false
+        return { ...this.state(), prepareFileRequired: true }
+      }
+      fail(422, message(error, '无法使用所选读取清单，请核对账号和资料'))
     } finally {
+      bytes?.fill(0)
       this.#validating = false
+      this.#preparing = undefined
     }
+    return this.state()
   }
 
   #launch(kind: ActiveTask['kind'], id: string, execute: (signal: AbortSignal) => Promise<void>,
@@ -497,8 +537,9 @@ export class LetterService {
   }
 
   async artifact(id: unknown, kind: 'letter' | 'folder'): Promise<string> {
-    this.#session()
-    const task = this.#task(id)
+    if (!isId(id)) fail(404, '没有找到这封来信')
+    const task = kind === 'letter' ? this.#tasks.get(id) : this.#task(id)
+    if (!task) fail(404, '没有找到这封来信')
     if (kind === 'letter' && !task.hasLetter) fail(409, '请先完成写信')
     const path = kind === 'letter' ? join(this.#folder(task.id), LETTER) : this.#folder(task.id)
     const stat = await lstat(path).catch(() => undefined)
@@ -507,6 +548,7 @@ export class LetterService {
   }
 
   change(action: string, input: Record<string, unknown> = {}, id?: string): Promise<LetterState> {
+    if (action === 'stop') this.#preparing?.abort()
     const run = async () => {
       if (action === 'start') await this.#start()
       else if (action === 'stop') await this.#stop()
@@ -514,7 +556,7 @@ export class LetterService {
         this.#session()
         if (action === 'sources') await this.#addSource(input)
         else if (action === 'discover') await this.#discoverAt(input)
-        else if (action === 'verify') await this.#verify(input.id)
+        else if (action === 'prepare' || action === 'verify') return this.#prepare(input)
         else if (action === 'rank') this.#rankGroups(input)
         else if (action === 'export') await this.#export(input)
         else if (action === 'write') await this.#write(id)

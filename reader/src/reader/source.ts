@@ -3,4 +3,5 @@ export interface Source {
   account: string
   databasePath: string
   manifestPath?: string
+  manifestBytes?: Uint8Array
 }

@@ -43,7 +43,7 @@ function send(result: AnnualRankMessage) {
 
 async function run(input: AnnualRankInput) {
   try {
-    const reader = new SqlcipherReader(input.account, input.databasePath, input.manifestPath)
+    const reader = new SqlcipherReader(input.account, input.databasePath, input.manifestBytes ?? input.manifestPath)
     if (input.mode === 'verify') await send({ type: 'verified', source: reader.verifyGroupSource() })
     if (input.mode === 'profile') await send({ type: 'profile', source: reader.ownerProfile() })
     if (input.mode === 'plan') await send({ type: 'plan', plan: planAnnual(reader) })
@@ -58,6 +58,7 @@ async function run(input: AnnualRankInput) {
       message: error instanceof ReaderError ? error.message : '无法读取本机微信资料，请核对账号和目录',
     })
   } finally {
+    input.manifestBytes?.fill(0)
     try { closeAllMessageConnections() }
     finally { if (process.connected) process.disconnect() }
   }

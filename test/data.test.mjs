@@ -67,3 +67,19 @@ test('reads encrypted fixtures only with their explicitly supplied local manifes
   assert.deepEqual(await rankGroups(source, bounds), expected)
   await assert.rejects(verifySource({ ...source, manifestPath: undefined }), /无法只读查询 contact\/contact.db/)
 })
+
+test('verifies, ranks and exports with in-memory authorized material after the fixture manifest is removed', { timeout: 30_000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), 'letter-data-memory-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const { source: fixture, bounds, expected } = await createFixture(root, { encrypted: true })
+  const manifestBytes = await readFile(fixture.manifestPath)
+  t.after(() => { manifestBytes.fill(0) })
+  await rm(fixture.manifestPath)
+
+  const source = { account: fixture.account, databasePath: fixture.databasePath, manifestBytes }
+  assert.equal((await verifySource(source)).label, '合成账号')
+  const groups = await rankGroups(source, bounds)
+  assert.deepEqual(groups, expected)
+  const result = await exportGroups(source, bounds, groups.slice(0, 2), join(root, '聊天记录'))
+  assert.equal(result.count, 82)
+})

@@ -14,13 +14,13 @@ assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))
 const pageUrl = new URL('/dsh/wechat-year-end-letter/', url)
 const root = await mkdtemp(join(tmpdir(), 'dsh-year-end-browser-'))
 const avatarUrl = 'https://wx.qlogo.cn/fixture-avatar'
-const fixture = await createFixture(root, { avatarUrl })
+const manual = process.argv.includes('--manual-source')
+const fixture = await createFixture(root, { avatarUrl, encrypted: manual })
 const dataLocation = join(root, 'xwechat_files')
 const accountDirectory = join(dataLocation, fixture.source.account)
 const databasePath = join(accountDirectory, 'db_storage')
 await mkdir(accountDirectory, { recursive: true })
 await rename(fixture.source.databasePath, databasePath)
-const manual = process.argv.includes('--manual-source')
 const format = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
 })
@@ -70,6 +70,10 @@ try {
     })
   })
   const page = await context.newPage()
+  const preparePath = pageUrl.pathname + 'api/prepare'
+  const isPrepare = request => request.method() === 'POST' && new URL(request.url()).pathname === preparePath
+  let prepareRequests = 0
+  page.on('request', request => { if (isPrepare(request)) prepareRequests++ })
   if (!manual) {
     // Only the desktop dialog is simulated. The real DSH sidebar, iframe
     // message exchange and local account discovery run in the installed plugin.
@@ -105,6 +109,20 @@ try {
   })
   const iframe = rightPane.locator('iframe[title="岁末来信"]')
   const panel = iframe.contentFrame()
+  const consentDialog = panel.getByRole('dialog', { name: '授权读取微信聊天记录' })
+  const prepareButton = panel.getByRole('button', { name: '准备读取数据', exact: true })
+  const openConsent = async () => {
+    await prepareButton.click()
+    await consentDialog.waitFor()
+  }
+  const cancelConsent = async () => {
+    const previous = prepareRequests
+    await openConsent()
+    await consentDialog.getByRole('button', { name: '取消', exact: true }).click()
+    await consentDialog.waitFor({ state: 'hidden' })
+    assert.equal(prepareRequests, previous, '取消授权时不应发送准备请求')
+    assert.equal(await panel.getByRole('button', { name: '统计本人发言', exact: true }).count(), 0)
+  }
   async function assertAccountProfile() {
     const selected = panel.locator('#account label:has(input[type="radio"]:checked)')
     await selected.getByText('合成账号', { exact: true }).waitFor()
@@ -200,21 +218,45 @@ try {
     assert.ok(discovery.ok(), '从模拟的桌面目录选择器查找合成账号')
     assert.deepEqual(discovery.request().postDataJSON(), { location: dataLocation })
   }
-  await assertAccountProfile()
-  assert.equal(await panel.locator('#ready-account').count(), 0, '展示昵称和头像不等于已验证账号')
-  await panel.getByRole('button', { name: '停止服务', exact: true }).click()
-  await panel.getByText('本机服务未启动').waitFor()
-  const [restarted] = await Promise.all([
-    page.waitForResponse(response => new URL(response.url()).pathname === pageUrl.pathname + 'api/start'),
-    panel.getByRole('button', { name: '启动岁末来信' }).click(),
+  const selected = panel.locator('#account label:has(input[type="radio"]:checked)')
+  await selected.getByText(fixture.source.account, { exact: true }).waitFor()
+  assert.equal(await selected.getByText('合成账号', { exact: true }).count(), 0, '首次授权前不读取联系人资料')
+  assert.equal(avatarRequests, 0)
+  assert.equal(await panel.locator('#ready-account').count(), 0)
+  await cancelConsent()
+
+  await openConsent()
+  const [automatic] = await Promise.all([
+    page.waitForResponse(response => isPrepare(response.request())),
+    consentDialog.getByRole('button', { name: '同意并准备', exact: true }).click(),
   ])
-  const restored = await restarted.json()
-  assert.equal(restored.sources[0].label, '合成账号', '重启后立即显示缓存的昵称')
-  assert.equal(restored.sources[0].avatarUrl, avatarUrl, '重启后立即显示缓存的头像')
-  assert.equal(restored.verified, undefined)
+  assert.ok(automatic.ok(), '同意后应开始尝试现有读取资料')
+  assert.equal(prepareRequests, 1, '只有明确同意后才发送一次自动准备请求')
+  const submittedConsent = automatic.request().postDataJSON()
+  assert.match(submittedConsent.id, /^[0-9a-f-]{36}$/u)
+  assert.deepEqual(submittedConsent, { id: submittedConsent.id, consent: true })
+  let prepared = await automatic.json()
+  if (manual) {
+    assert.equal(prepared.prepareFileRequired, true, '找不到现有配置时应要求选择文件')
+    assert.equal(prepared.verified, undefined)
+    const picker = panel.getByRole('dialog', { name: '选择已有授权读取配置' })
+    await picker.waitFor()
+    await picker.getByRole('button', { name: '选择配置文件', exact: true }).waitFor()
+    const [explicit] = await Promise.all([
+      page.waitForResponse(response => isPrepare(response.request())),
+      picker.locator('input[type="file"]').setInputFiles(fixture.source.manifestPath),
+    ])
+    assert.ok(explicit.ok(), '授权后可使用明确选中的合成配置文件')
+    assert.equal(prepareRequests, 2)
+    const submittedFile = explicit.request().postDataJSON()
+    assert.equal(submittedFile.id, submittedConsent.id)
+    assert.equal(submittedFile.consent, true)
+    assert.equal(typeof submittedFile.manifestText, 'string')
+    prepared = await explicit.json()
+  }
+  assert.equal(prepared.verified?.id, submittedConsent.id)
+  await panel.getByText('已准备读取', { exact: true }).waitFor()
   await assertAccountProfile()
-  await panel.getByRole('button', { name: '验证读取' }).click()
-  await panel.getByText('验证通过', { exact: true }).waitFor()
   const ranges = letterDateRanges()
   assert.equal(await panel.getByLabel('开始日期').inputValue(), ranges.annual.start)
   assert.equal(await panel.getByLabel('结束日期').inputValue(), ranges.annual.end)
@@ -283,20 +325,48 @@ try {
   await letterPage.close()
   await assertChatPreserved()
 
+  await panel.getByRole('button', { name: '停止服务', exact: true }).click()
+  await panel.getByText('本机服务未启动').waitFor()
+  await panel.getByRole('heading', { name: '历史来信', exact: true }).waitFor()
+  const historyDownload = panel.getByRole('link', { name: '下载 HTML', exact: true })
+  await historyDownload.waitFor()
+  const stoppedLetter = new URL(await historyDownload.getAttribute('href'), url)
+  stoppedLetter.search = ''
+  assert.equal(stoppedLetter.href, letter.href, '停服后历史来信指向同一静态文件')
+  const historyPage = await context.newPage()
+  await historyPage.goto(stoppedLetter.href)
+  await historyPage.getByText('这是一封由 DSH 脚本模型根据合成群聊完成的验收来信。').waitFor()
+  await historyPage.close()
+
   await tab.hover()
   await tab.locator('[data-dockkit-tab-close]').click()
   await tab.waitFor({ state: 'detached' })
   await iframe.waitFor({ state: 'detached' })
   await entry.click()
-  await panel.getByText('已成信', { exact: true }).waitFor()
+  await panel.getByText('本机服务未启动').waitFor()
+  await panel.getByRole('heading', { name: '历史来信', exact: true }).waitFor()
+  await historyDownload.waitFor()
+
+  const [restarted] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === pageUrl.pathname + 'api/start'),
+    panel.getByRole('button', { name: '启动岁末来信' }).click(),
+  ])
+  const restored = await restarted.json()
+  assert.equal(restored.sources[0].label, '合成账号', '重启后可显示已缓存的昵称')
+  assert.equal(restored.sources[0].avatarUrl, avatarUrl, '重启后可显示已缓存的头像')
+  assert.equal(restored.verified, undefined, '停服清除读取授权')
+  assert.ok(restored.savedLetters.some(saved => saved.id === id))
+  assert.equal(await panel.locator('#ready-account').count(), 0)
   await assertAccountProfile()
+  await cancelConsent()
   assert.equal(await tab.count(), 1)
   assert.equal(await iframe.count(), 1)
   await assertChatPreserved()
 
   console.log(JSON.stringify({ taskId: id, fixture: root, groups: 3, coverage: 98, letter: letter.href,
     source: manual ? 'manual' : 'mocked-desktop-directory-picker',
-    profileBeforeVerify: true, profileAfterRestart: true, avatar: 'intercepted-fixture',
+    consentBeforePrepare: true, profileAfterPrepare: true, profileAfterRestart: true, avatar: 'intercepted-fixture',
+    historyAfterStop: true, fileFallback: manual, reauthorizationAfterRestart: true,
     sidebar: true, panelReopen: true, draftPreserved: hasDraft, previewPreserved: true, taskRoute: taskPath,
     opened: process.argv.includes('--open') }))
 } finally {

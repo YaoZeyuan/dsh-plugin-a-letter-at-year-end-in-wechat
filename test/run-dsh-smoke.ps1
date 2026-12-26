@@ -75,14 +75,7 @@ function Show-RedactedLog ([string] $Path, [int] $Tail) {
 
 Push-Location -LiteralPath $project
 try {
-    if (-not $Tarball) {
-        $manifest = Get-Content -LiteralPath (Join-Path $project 'package.json') -Raw | ConvertFrom-Json
-        $Tarball = Join-Path $root ($manifest.name + '-' + $manifest.version + '.tgz')
-        & corepack pnpm pack --pack-destination $root
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $Tarball -PathType Leaf)) {
-            throw '岁末来信打包失败。'
-        }
-    }
+    $source = if ($Tarball) { $Tarball } else { $project }
 
     Set-Location -LiteralPath $root
     $env:DSH_HOME = $homePath
@@ -95,8 +88,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw '无法读取本机 DSH 版本。' }
     & $cliWrapper web --dump-config | Out-Null
     if ($LASTEXITCODE -ne 0) { throw '无法初始化隔离的 DSH Web 配置。' }
-    & $cliWrapper plugin --profile web add $Tarball
-    if ($LASTEXITCODE -ne 0) { throw 'DSH 未能安装岁末来信 npm 包。' }
+    & $cliWrapper plugin --profile web add $source
+    if ($LASTEXITCODE -ne 0) { throw 'DSH 未能加载岁末来信项目。' }
 
     $modelPath = ConvertTo-Json -InputObject (Join-Path $PSScriptRoot 'model-fixture.mjs') -Compress
     $dataJson = ConvertTo-Json -InputObject $dataPath -Compress

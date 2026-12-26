@@ -59,6 +59,11 @@ export interface LetterInput {
   onProgress?: (snapshot: LetterProgress) => void
 }
 
+export interface LetterConversation {
+  create(directory: string): Promise<string>
+  send(sessionId: string, requestId: string, prompt: string): Promise<void>
+}
+
 export interface RankJob {
   id: string
   status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
@@ -72,17 +77,19 @@ export interface RankJob {
 export interface TaskSummary {
   id: string
   title: string
-  status: 'exporting' | 'ready' | 'writing' | 'completed' | 'failed' | 'cancelled'
+  status: 'exporting' | 'ready' | 'writing' | 'submitted' | 'completed' | 'failed' | 'cancelled'
   stage?: ExportProgress['stage'] | LetterProgress['stage']
   progress?: { checked: number; total?: number }
   error?: string
   hasMaterials: boolean
   hasLetter: boolean
+  sessionId?: string
   createdAt: string
 }
 
 export interface Task extends TaskSummary {
   sourceId: string
+  handoff?: { sessionId: string; requestId: string; accepted: boolean }
 }
 
 export interface LetterState {
@@ -94,6 +101,7 @@ export interface LetterState {
   rank?: RankJob
   tasks: TaskSummary[]
   savedLetters: TaskSummary[]
+  hasFont?: boolean
   prepareFileRequired?: true
   /** Safe explanation shown when automatic key retrieval needs the manual manifest fallback. */
   prepareNotice?: string

@@ -7,7 +7,7 @@ export interface Dates {
   end: string
 }
 
-export type TaskAction = 'write' | 'cancel' | 'open' | 'folder'
+export type TaskAction = 'handoff' | 'cancel' | 'folder'
 export const MAX_REQUEST_BYTES = 1024 * 1024
 
 export type Command =
@@ -17,6 +17,7 @@ export type Command =
   | { kind: 'prepare'; input: { id: string; consent: true; manifestText?: string } }
   | { kind: 'rank'; input: Dates }
   | { kind: 'export'; input: { rankId: string; groupIds: string[] } }
+  | { kind: 'font'; file: File }
   | { kind: 'task'; id: string; action: TaskAction }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -63,6 +64,14 @@ export function getState(signal: AbortSignal) {
 }
 
 export function postCommand(command: Command, signal: AbortSignal) {
+  if (command.kind === 'font') {
+    return request('/font', {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain', 'X-Year-End-Letter': '1' },
+      body: command.file,
+      signal,
+    })
+  }
   let path = '/' + command.kind
   if (command.kind === 'task') path = '/tasks/' + encodeURIComponent(command.id) + '/' + command.action
   if (command.kind === 'discover') path = '/sources/discover'

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import AccountChoices from './AccountChoices.vue'
 import { MAX_REQUEST_BYTES, rankingActive, taskActive, type TaskAction } from './api.js'
@@ -21,9 +21,12 @@ const accountChanged = ref(false)
 const prepareDialog = ref<HTMLDialogElement>()
 const manifestInput = ref<HTMLInputElement>()
 const chooseManifestButton = ref<HTMLButtonElement>()
+const fontInput = ref<HTMLInputElement>()
 const prepareId = ref('')
 const prepareNeedsFile = ref(false)
 let prepareSequence = 0
+let cancelSessionNavigation: (() => void) | undefined
+let sessionNavigationSequence = 0
 const prepareAccount = computed(() => state.value?.sources.find(source => source.id === prepareId.value))
 
 const hasActiveTask = computed(() => state.value?.tasks.some(taskActive) ?? false)
@@ -57,6 +60,12 @@ watch(state, snapshot => {
 watch(() => state.value?.running && route.name === 'boot', active => {
   if (active) void router.replace({ name: 'workspace' })
 })
+
+watch(() => route.params.taskId, id => {
+  if (typeof id === 'string' && state.value?.running) void refresh()
+})
+
+onBeforeUnmount(() => cancelSessionNavigation?.())
 
 async function stop() {
   if ((hasActiveTask.value || rankingActive(state.value?.rank)) &&
@@ -168,8 +177,55 @@ async function exportGroups(input: { rankId: string; groupIds: string[] }) {
   if (created) await router.push({ name: 'task', params: { taskId: created.id } })
 }
 
-function onTaskAction(id: string, action: TaskAction) {
-  void act({ kind: 'task', id, action })
+function importFont(event: Event) {
+  const input = event.currentTarget as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  if (file) void act({ kind: 'font', file })
+}
+
+function openSession(sessionId: string) {
+  const origin = window.location.origin
+  const unavailable = '未能跳转到 DSH 对话，请在 DSH 会话列表中打开这封来信的对话。'
+  error.value = ''
+  cancelSessionNavigation?.()
+  if (!embedded || origin === 'null') {
+    error.value = unavailable
+    return
+  }
+  const requestId = globalThis.crypto?.randomUUID?.() ?? String(performance.timeOrigin) + '.' + (++sessionNavigationSequence)
+  const timer = window.setTimeout(() => finish(unavailable), 2000)
+  function cleanup() {
+    window.clearTimeout(timer)
+    window.removeEventListener('message', receive)
+    cancelSessionNavigation = undefined
+  }
+  function finish(failure?: string) {
+    cleanup()
+    if (failure) error.value = failure
+  }
+  function receive(event: MessageEvent<unknown>) {
+    if (event.source !== window.parent || event.origin !== origin) return
+    const data = event.data
+    if (typeof data !== 'object' || data === null || !('type' in data) ||
+        data.type !== 'year-end-letter:session-result' || !('requestId' in data) || data.requestId !== requestId ||
+        !('status' in data)) return
+    finish(data.status === 'opened' ? undefined : unavailable)
+  }
+  cancelSessionNavigation = cleanup
+  window.addEventListener('message', receive)
+  try {
+    window.parent.postMessage({ type: 'year-end-letter:open-session', requestId, sessionId }, origin)
+  } catch {
+    finish(unavailable)
+  }
+}
+
+async function onTaskAction(id: string, action: TaskAction) {
+  const result = await act({ kind: 'task', id, action })
+  if (action !== 'handoff') return
+  const sessionId = result?.tasks.find(task => task.id === id)?.sessionId
+  if (sessionId) openSession(sessionId)
 }
 </script>
 
@@ -189,7 +245,7 @@ function onTaskAction(id: string, action: TaskAction) {
           :disabled="!state || !!operation" :can-retry="!state && !!statusError"
           @start="act({ kind: 'start' })" @retry="refresh" />
         <TasksPanel v-if="state?.savedLetters.length" :tasks="state.savedLetters" :verified="false" :history="true"
-          :busy="false" :submitting="!!operation" @action="onTaskAction" />
+          :busy="false" :submitting="!!operation" @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
       </template>
       <div v-else-if="route.name !== 'boot'" id="workspace">
         <header class="page-heading">
@@ -242,10 +298,21 @@ function onTaskAction(id: string, action: TaskAction) {
             <RankingPanel v-if="verified" :key="verified.id" :rank="state.rank" :busy="busy" :requesting="operation === 'rank'"
               @rank="act({ kind: 'rank', input: $event })" @export="exportGroups"
               @error="error = $event" />
+            <section v-if="state.hasFont !== undefined" class="panel" aria-labelledby="font-heading">
+              <div class="heading-row">
+                <h2 id="font-heading">来信字体</h2>
+                <span class="account-state">{{ state.hasFont ? '已导入仓耳今楷 02 W04' : '使用本机楷体' }}</span>
+              </div>
+              <p id="font-hint" class="empty">可导入内嵌仓耳今楷 02 W04 的本机 HTML 或字体 CSS。</p>
+              <input ref="fontInput" type="file" accept=".html,.htm,.css" aria-label="来信字体文件" hidden @change="importFont">
+              <button class="button quiet" type="button" aria-describedby="font-hint" :disabled="busy"
+                @click="fontInput?.click()">{{ operation === 'font' ? '正在导入' : '导入来信字体' }}</button>
+            </section>
           </div>
           <component :is="Component" :tasks="verified ? state.tasks : state.savedLetters"
             :verified="!!verified" :history="!verified" :busy="busy"
-            :submitting="!!operation" @action="onTaskAction" />
+            :submitting="!!operation" :handoff-available="state.hasFont !== undefined"
+            @action="onTaskAction" @open-session="openSession" @refresh="refresh" />
         </div>
       </div>
     </RouterView>
@@ -262,7 +329,7 @@ function onTaskAction(id: string, action: TaskAction) {
           <p>准备后，岁末来信可以读取 <strong>{{ prepareAccount?.label }}</strong> 的本机微信聊天记录。</p>
           <p>同意后，岁末来信会先验证并复用本机保存的数据库密钥缓存。需要补充时，会在 Windows 上以只读方式扫描正在运行的微信进程内存，只识别并逐库校验数据库密钥，不保留其他内存内容，也不会把密钥发送到网络。通过的密钥保存在本机插件数据目录，供下次自动复用。</p>
           <p>每次启动服务后，读取聊天资料仍需重新授权。使用已有的授权配置时，只将本次会话使用的密钥保留在内存。</p>
-          <p>只有点击生成来信后，岁末来信才会将导出的聊天内容交给 DSH 当前模型。使用远程模型时，内容会发送至其服务商。</p>
+          <p>点击「交给 DSH 写信」后，DSH 会在对话中读取本次导出的聊天记录。使用远程模型时，读取的内容可能会发送至模型提供方。</p>
         </template>
       </div>
       <input id="prepare-file" ref="manifestInput" type="file" accept=".json,application/json" aria-label="已有授权读取配置 JSON"

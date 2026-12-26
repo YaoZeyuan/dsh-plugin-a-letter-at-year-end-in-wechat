@@ -103,11 +103,11 @@ try {
   assert.ok(home?.ok(), 'DSH 首页应可通过本机所有者会话打开')
   const entry = page.getByRole('button', { name: '岁末来信', exact: true })
   const welcome = page.getByRole('dialog', { name: /^(预览版说明|Preview Notice)$/u })
-  const rightPane = page.locator('[data-rightbar-col]')
-  const tab = rightPane.locator('[data-dockkit-tab]').filter({
+  const rightPane = page.locator('[data-rightbar-col]:visible')
+  const tab = rightPane.locator('[data-dockkit-tab]:visible').filter({
     has: page.getByText('岁末来信', { exact: true }),
   })
-  const iframe = rightPane.locator('iframe[title="岁末来信"]')
+  const iframe = rightPane.locator('iframe[title="岁末来信"]:visible')
   const panel = iframe.contentFrame()
   const consentDialog = panel.getByRole('dialog', { name: '授权读取微信聊天记录' })
   const prepareButton = panel.getByRole('button', { name: '准备读取数据', exact: true })
@@ -283,20 +283,39 @@ try {
   assert.match(taskPath, /\/tasks\/[0-9a-f-]{36}$/u, '提交导出后应打开当前任务详情路由')
   await panel.getByText('TXT 已就绪', { exact: true }).waitFor({ timeout: 120_000 })
 
-  await panel.getByRole('button', { name: '生成来信' }).click()
-  await panel.getByText('已成信', { exact: true }).waitFor({ timeout: 120_000 })
-  const download = await panel.getByRole('link', { name: '下载 HTML' }).getAttribute('href')
-  const letter = new URL(download, url)
-  letter.search = ''
-  const id = letter.pathname.split('/').at(-1)
-  assert.equal(taskPath, pageUrl.pathname + 'tasks/' + id)
+  const id = taskPath.split('/').at(-1)
+  const handoffPath = pageUrl.pathname + 'api/tasks/' + id + '/handoff'
+  let handoffRequests = 0
+  page.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname === handoffPath) handoffRequests++
+  })
+  const [handoff] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === handoffPath),
+    panel.getByRole('button', { name: '交给 DSH 写信' }).click(),
+  ])
+  assert.ok(handoff.ok(), '应成功向普通 DSH 对话提交写信消息')
+  const task = (await handoff.json()).tasks.find(item => item.id === id)
+  assert.match(task?.sessionId, /^session-[0-9a-f-]{36}$/u)
+  assert.equal(task.status, 'submitted')
+  const letterConversation = page.locator(`[data-conversation-session="${task.sessionId}"]:visible`)
+  await letterConversation.waitFor()
+  await letterConversation.getByText('岁末来信已生成。', { exact: true }).waitFor({ timeout: 120_000 })
+
+  await entry.click()
   const frame = await (await iframe.elementHandle()).contentFrame()
   assert.ok(frame)
   const reloaded = await frame.goto(new URL(taskPath, url).href)
   assert.ok(reloaded?.ok(), '任务深链应能直接刷新')
   await panel.getByRole('heading', { name: '任务详情', exact: true }).waitFor()
-  await panel.getByText('已成信', { exact: true }).waitFor()
+  await panel.getByText('来信已生成', { exact: true }).waitFor()
   assert.equal(await framePath(), taskPath)
+  await panel.getByRole('button', { name: '打开 DSH 对话', exact: true }).click()
+  await letterConversation.waitFor()
+  assert.equal(handoffRequests, 1, '再次打开对话不应重复提交提示词')
+  const download = await panel.getByRole('link', { name: '下载 HTML' }).getAttribute('href')
+  const letter = new URL(download, url)
+  letter.search = ''
+  assert.equal(letter.pathname, pageUrl.pathname + 'letters/' + id)
   await panel.getByRole('link', { name: '全部任务', exact: true }).click()
   await panel.getByRole('heading', { name: '写信任务', exact: true }).waitFor()
   assert.equal(await framePath(), workspacePath)
@@ -311,11 +330,18 @@ try {
     const file = await readFile(join(directory, '来信.html'), 'utf8')
     assert.match(file, /根据合成群聊完成的验收来信/)
   }
+  await panel.getByRole('button', { name: '打开来信', exact: true }).click()
+  const letterPreview = panel.getByRole('dialog', { name: '来信预览' })
+  await letterPreview.waitFor()
+  const previewFrame = letterPreview.locator('iframe[title="岁末来信 HTML"]')
+  assert.equal(await previewFrame.getAttribute('sandbox'), '')
+  await previewFrame.contentFrame().getByRole('heading', { name: '岁末来信', exact: true }).waitFor()
+  await letterPreview.getByRole('button', { name: '关闭预览' }).click()
+  await letterPreview.waitFor({ state: 'hidden' })
   if (process.argv.includes('--open')) {
-    const [response] = await Promise.all([
-      page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/' + id + '/open')),
-      panel.getByRole('button', { name: '打开来信' }).click(),
-    ])
+    const response = await context.request.post(new URL(pageUrl.pathname + 'api/tasks/' + id + '/open', url).href, {
+      headers: { 'X-Year-End-Letter': '1' }, data: {},
+    })
     assert.ok(response.ok(), '系统浏览器打开操作通过')
   }
   const letterPage = await context.newPage()
@@ -323,7 +349,6 @@ try {
   await letterPage.getByRole('heading', { name: '岁末来信', exact: true }).first().waitFor()
   await letterPage.getByText('这是一封由 DSH 脚本模型根据合成群聊完成的验收来信。').waitFor()
   await letterPage.close()
-  await assertChatPreserved()
 
   await panel.getByRole('button', { name: '停止服务', exact: true }).click()
   await panel.getByText('本机服务未启动').waitFor()
@@ -361,14 +386,13 @@ try {
   await cancelConsent()
   assert.equal(await tab.count(), 1)
   assert.equal(await iframe.count(), 1)
-  await assertChatPreserved()
 
   console.log(JSON.stringify({ taskId: id, fixture: root, groups: 3, coverage: 98, letter: letter.href,
     source: manual ? 'manual' : 'mocked-desktop-directory-picker',
     consentBeforePrepare: true, profileAfterPrepare: true, profileAfterRestart: true, avatar: 'intercepted-fixture',
     historyAfterStop: true, fileFallback: manual, reauthorizationAfterRestart: true,
     sidebar: true, panelReopen: true, draftPreserved: hasDraft, previewPreserved: true, taskRoute: taskPath,
-    opened: process.argv.includes('--open') }))
+    opened: process.argv.includes('--open'), openedInPlugin: true, handoffSessionId: task.sessionId }))
 } finally {
   await browser.close()
 }

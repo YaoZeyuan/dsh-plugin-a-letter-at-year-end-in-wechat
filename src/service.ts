@@ -4,15 +4,16 @@ import { isAbsolute, join, normalize } from 'node:path'
 import { prepareAutomaticReading, type AutomaticReadingResult } from '../reader/dist/accounts/automatic-keys.js'
 import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
-import { renderLetter } from './letter-html.js'
+import { fallbackLetterFont, importLetterFont, letterFontFile } from './letter-font.js'
 import { discoverSources, discoverSourcesAt } from './local-sources.js'
 import type {
-  AccountProfile, AnnualBounds, ExportProgress, LetterInput, LetterState, RankGroup, RankJob, RankProgress, ReadSource, Source,
+  AccountProfile, AnnualBounds, ExportProgress, LetterConversation, LetterState, RankGroup, RankJob, RankProgress, ReadSource, Source,
   StoredSource, Task, TaskSummary,
 } from './contracts.js'
 
 export const MATERIALS = '聊天记录'
 export const LETTER = '来信.html'
+const LETTER_PROMPT = '写信提示词.md'
 const manifestLimit = 4 * 1024 * 1024
 const preparationTimeout = 120_000
 export const isId = (value: unknown): value is string =>
@@ -147,6 +148,7 @@ function readTaskStatus(value: unknown): TaskSummary['status'] | undefined {
     case 'exporting':
     case 'ready':
     case 'writing':
+    case 'submitted':
     case 'completed':
     case 'failed':
     case 'cancelled':
@@ -156,16 +158,24 @@ function readTaskStatus(value: unknown): TaskSummary['status'] | undefined {
   }
 }
 
+function isSessionId(value: unknown): value is string {
+  return typeof value === 'string' && /^[A-Za-z0-9_-]{1,128}$/u.test(value)
+}
+
 function readTask(value: unknown, id: string): Task | undefined {
   if (!isRecord(value) || value.id !== id || !isId(value.sourceId) || typeof value.createdAt !== 'string') return undefined
   const status = readTaskStatus(value.status)
   if (!status) return undefined
+  const handoff = value.handoff
   return {
     id, sourceId: value.sourceId, status, createdAt: value.createdAt,
     title: typeof value.title === 'string' ? value.title : '岁末来信',
     error: typeof value.error === 'string' ? value.error : undefined,
     hasMaterials: false,
     hasLetter: false,
+    handoff: isRecord(handoff) && isSessionId(handoff.sessionId) && isId(handoff.requestId) && typeof handoff.accepted === 'boolean'
+      ? { sessionId: handoff.sessionId, requestId: handoff.requestId, accepted: handoff.accepted }
+      : undefined,
   }
 }
 
@@ -185,14 +195,14 @@ type AutomaticKeys = (source: ReadSource, signal: AbortSignal) => Promise<Automa
 
 interface ServiceOptions {
   dataDir: string
-  generate: (input: LetterInput) => Promise<string>
+  conversation?: LetterConversation
   backend?: Backend
   discover?: () => Promise<StoredSource[]>
   automaticKeys?: AutomaticKeys
 }
 
 interface ActiveTask {
-  kind: 'rank' | 'export' | 'write'
+  kind: 'rank' | 'export'
   id: string
   controller: AbortController
   done: Promise<void>
@@ -200,7 +210,8 @@ interface ActiveTask {
 
 export class LetterService {
   #root: string
-  #generate: ServiceOptions['generate']
+  #conversation: ServiceOptions['conversation']
+  #hasFont = false
   #backend: Backend
   #discover: NonNullable<ServiceOptions['discover']>
   #automaticKeys: AutomaticKeys
@@ -220,10 +231,10 @@ export class LetterService {
   #active: ActiveTask | undefined
   #mutations: Promise<unknown> = Promise.resolve()
 
-  constructor({ dataDir, generate, backend = data, discover = discoverSources, automaticKeys }: ServiceOptions) {
+  constructor({ dataDir, conversation, backend = data, discover = discoverSources, automaticKeys }: ServiceOptions) {
     if (!isAbsolute(dataDir)) throw new Error('岁末来信数据目录须为绝对路径')
     this.#root = dataDir
-    this.#generate = generate
+    this.#conversation = conversation
     this.#backend = backend
     this.#discover = discover
     this.#automaticKeys = automaticKeys ?? ((source, signal) => prepareAutomaticReading(source, dataDir, signal))
@@ -235,7 +246,7 @@ export class LetterService {
     return save(join(this.#folder(task.id), 'task.json'), JSON.stringify(task, null, 2) + '\n')
   }
 
-  async #transition(task: Task, changes: Partial<TaskSummary>): Promise<void> {
+  async #transition(task: Task, changes: Partial<Task>): Promise<void> {
     const updated = { ...task, ...changes }
     await this.#saveTask(updated)
     Object.assign(task, updated)
@@ -301,21 +312,36 @@ export class LetterService {
     const verified = this.#verified
     const sorted = [...this.#tasks.values()].sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     const tasks = sorted.filter(task => task.sourceId === verified?.id)
-      .map(({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt }) =>
-        ({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt }))
-    const savedLetters = sorted.filter(task => task.hasLetter).map(({ id, title, createdAt }): TaskSummary =>
-      ({ id, title, status: 'completed', hasLetter: true, hasMaterials: false, createdAt }))
+      .map(({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt, handoff }): TaskSummary =>
+        ({ id, title, status: hasLetter ? 'completed' : status, stage, progress, error, hasMaterials, hasLetter, createdAt,
+          sessionId: handoff?.accepted ? handoff.sessionId : undefined }))
+    const savedLetters = sorted.filter(task => task.hasLetter).map(({ id, title, createdAt, handoff }): TaskSummary =>
+      ({ id, title, status: 'completed', hasLetter: true, hasMaterials: false, createdAt,
+        sessionId: handoff?.accepted ? handoff.sessionId : undefined }))
     return {
       running: this.#running,
       sources: this.#running ? this.#accounts().map(({ id, account, label }) => ({
         id, account, label, ...this.#profiles.get(id),
       })) : [],
       selectedId: this.#selected, verified, validating: this.#validating, prepareNotice: this.#prepareNotice,
-      rank: this.#rank, tasks, savedLetters,
+      rank: this.#rank, tasks, savedLetters, hasFont: this.#hasFont,
     }
   }
 
+  async #checkLetter(task: Task): Promise<void> {
+    const directory = this.#folder(task.id)
+    const folder = await lstat(directory).catch(() => undefined)
+    task.hasLetter = folder?.isDirectory() === true && await fileExists(join(directory, LETTER))
+  }
+
+  async refreshState(): Promise<LetterState> {
+    const tasks = [...this.#tasks.values()].filter(task => task.handoff?.accepted)
+    await Promise.all(tasks.map(task => this.#checkLetter(task)))
+    return this.state()
+  }
+
   async loadHistory(repair = false) {
+    this.#hasFont = await fileExists(join(this.#root, letterFontFile))
     const tasks = new Map<string, Task>()
     const entries = await readdir(join(this.#root, 'tasks'), { withFileTypes: true }).catch(error => {
       if (!repair && errorCode(error) === 'ENOENT') return []
@@ -327,7 +353,7 @@ export class LetterService {
       const task = readTask(saved, entry.name)
       if (!task) continue
       if (repair) task.hasMaterials = await fileExists(join(this.#folder(task.id), MATERIALS, '导出索引.txt'))
-      task.hasLetter = await fileExists(join(this.#folder(task.id), LETTER))
+      await this.#checkLetter(task)
       if (repair && (task.status === 'exporting' || task.status === 'writing')) {
         task.status = 'failed'
         task.error = '服务上次退出时任务尚未完成'
@@ -580,30 +606,53 @@ export class LetterService {
     })
   }
 
-  async #write(id: unknown): Promise<void> {
-    this.#idle()
+  async #handoff(id: unknown): Promise<void> {
     const task = this.#task(id)
+    if (task.handoff?.accepted) return
+    this.#idle()
+    const conversation = this.#conversation
+    if (!conversation) fail(503, '当前 DSH 无法创建写信对话')
     if (!task.hasMaterials) fail(409, '请先完成 TXT 导出')
     const directory = this.#folder(task.id)
     if (!await fileExists(join(directory, MATERIALS, '导出索引.txt'))) fail(409, '找不到本次 TXT 索引，请重新导出')
-    await this.#transition(task, { status: 'writing', stage: 'reading', error: undefined })
-    this.#launch('write', task.id, async signal => {
-      const result = await this.#generate({ directory, signal, onProgress: snapshot => {
-        task.stage = snapshot.stage
-        task.progress = { checked: snapshot.checked, total: snapshot.total }
-      } })
-      signal.throwIfAborted()
-      const markup = renderLetter(result)
-      await save(join(directory, LETTER), markup)
-      await this.#transition(task, { status: 'completed', stage: undefined, progress: undefined, hasLetter: true })
-    }, (error, cancelled) => this.#failed(task, error, cancelled, '写信失败，可以使用原来的 TXT 重试'))
+    let handoff = task.handoff
+    const promptPath = join(directory, LETTER_PROMPT)
+    if (!handoff) {
+      const label = this.#verified?.label ?? '本人'
+      const instructions = await readFile(new URL('./letter-handoff-prompt.md', import.meta.url), 'utf8')
+      const prompt = `收信人：${JSON.stringify(label)}\n资料时间：${JSON.stringify(task.title)}\n\n${instructions.trimEnd()}\n`
+      const fontPath = join(this.#root, letterFontFile)
+      const font = this.#hasFont && await fileExists(fontPath) ? await readFile(fontPath, 'utf8') : fallbackLetterFont
+      await save(join(directory, letterFontFile), font)
+      await save(promptPath, prompt)
+      const sessionId = await conversation.create(directory)
+      if (!isSessionId(sessionId)) fail(502, 'DSH 未返回有效的写信对话')
+      handoff = { sessionId, requestId: randomUUID(), accepted: false }
+      // Persist the request identity before sending so a lost reply can be retried in the same conversation.
+      await this.#transition(task, { handoff })
+    }
+    await conversation.send(handoff.sessionId, handoff.requestId, await readFile(promptPath, 'utf8'))
+    await this.#transition(task, { handoff: { ...handoff, accepted: true }, status: 'submitted',
+      stage: undefined, progress: undefined, error: undefined })
+  }
+
+  async #saveFont(value: unknown): Promise<void> {
+    if (typeof value !== 'string') fail(422, '请选择包含仓耳今楷字体的 HTML 或 CSS 文件')
+    let font: string
+    try { font = importLetterFont(value) }
+    catch (error) { fail(422, message(error, '未识别到可用的仓耳今楷字体')) }
+    await save(join(this.#root, letterFontFile), font)
+    this.#hasFont = true
   }
 
   async artifact(id: unknown, kind: 'letter' | 'folder'): Promise<string> {
     if (!isId(id)) fail(404, '没有找到这封来信')
     const task = kind === 'letter' ? this.#tasks.get(id) : this.#task(id)
     if (!task) fail(404, '没有找到这封来信')
-    if (kind === 'letter' && !task.hasLetter) fail(409, '请先完成写信')
+    if (kind === 'letter') {
+      await this.#checkLetter(task)
+      if (!task.hasLetter) fail(409, '请先完成写信')
+    }
     const path = kind === 'letter' ? join(this.#folder(task.id), LETTER) : this.#folder(task.id)
     const stat = await lstat(path).catch(() => undefined)
     if (!(kind === 'letter' ? stat?.isFile() : stat?.isDirectory())) fail(404, '找不到这次任务的本机文件')
@@ -622,7 +671,8 @@ export class LetterService {
         else if (action === 'prepare' || action === 'verify') return this.#prepare(input)
         else if (action === 'rank') this.#rankGroups(input)
         else if (action === 'export') await this.#export(input)
-        else if (action === 'write') await this.#write(id)
+        else if (action === 'handoff') await this.#handoff(id)
+        else if (action === 'font') await this.#saveFont(input.text)
         else if (action === 'cancel') {
           const task = this.#task(id)
           const active = this.#active

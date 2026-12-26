@@ -88,15 +88,24 @@ if (process.env.YEAR_END_LETTER_SMOKE_DATA) {
   const taskDirectory = join(process.env.YEAR_END_LETTER_SMOKE_DATA, 'tasks', id)
   assert.match(await readFile(join(taskDirectory, '聊天记录', '导出索引.txt'), 'utf8'), /岁末来信/u)
 }
-await request('/api/tasks/' + id + '/write', {})
+const taskLookup = state => state.tasks.find(task => task.id === id)
+const handoffPath = '/api/tasks/' + id + '/handoff'
+const handedOff = taskLookup(await request(handoffPath, {}))
+assert.equal(handedOff.status, 'submitted')
+assert.match(handedOff.sessionId, /^session-[0-9a-f-]{36}$/u, '应创建普通 DSH 对话')
+const handedOffAgain = taskLookup(await request(handoffPath, {}))
+assert.equal(handedOffAgain.sessionId, handedOff.sessionId, '写信任务应复用已经提交的对话')
 const completed = await watch(state => state.tasks.find(task => task.id === id), '写信失败')
 assert.equal(completed.hasLetter, true)
+assert.equal(completed.sessionId, handedOff.sessionId)
 const markup = await request('/letters/' + id)
 assert.match(markup, /<!DOCTYPE html>[\s\S]+<h1>岁末来信<\/h1>/u)
+assert.match(markup, /TsangerJinKai02/u, '成品应内嵌字体配置')
 const stopped = await request('/api/stop', {})
 assert.equal(stopped.running, false)
 assert.equal(stopped.verified, undefined)
 assert.ok(stopped.savedLetters.some(letter => letter.id === id), '停服后仍可列出已生成来信')
+assert.equal(stopped.savedLetters.find(letter => letter.id === id).sessionId, handedOff.sessionId)
 assert.equal(await request('/letters/' + id), markup, '停服后可直接读取静态来信')
 if (process.env.YEAR_END_LETTER_SMOKE_COOKIE) {
   const withoutOwner = await fetch(new URL(base + '/letters/' + id, url), { signal, redirect: 'manual' })
@@ -113,5 +122,5 @@ assert.equal((await request('/api/prepare', { id: added.selectedId, consent: tru
 await request('/api/stop', {})
 
 console.log(JSON.stringify({ fixture: root, groups: rank.groups.length, shards: rank.progress.total, taskId: id,
-  letter: new URL(base + '/letters/' + id, url).href, opened: process.argv.includes('--open'),
+  letter: new URL(base + '/letters/' + id, url).href, sessionId: completed.sessionId, opened: process.argv.includes('--open'),
   consentRequired: true, letterReadableAfterStop: true, reauthorizationAfterRestart: true }))

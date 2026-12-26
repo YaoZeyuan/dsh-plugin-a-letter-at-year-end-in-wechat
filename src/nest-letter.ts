@@ -9,12 +9,14 @@ import type { ArgumentsHost, DynamicModule, ExceptionFilter, ExecutionContext } 
 import { NestFactory } from '@nestjs/core'
 import { ExpressAdapter } from '@nestjs/platform-express'
 import type { LetterState } from './contracts.js'
+import { maxLetterFontImportBytes } from './letter-font.js'
 import { fail, isId, isRecord, LetterService } from './service.js'
 
 export const PREFIX = '/dsh/wechat-year-end-letter'
 const webRoot = new URL('./web/', import.meta.url)
 const html = 'text/html; charset=utf-8'
 const csp = "default-src 'self'; img-src 'self' https://qlogo.cn https://*.qlogo.cn https://qpic.cn https://*.qpic.cn; form-action 'self'; base-uri 'none'; frame-ancestors 'self'"
+const letterPolicy = "sandbox; default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
 const missing = '找不到这个岁末来信页面'
 const assetTypes: Readonly<Record<string, string | undefined>> = {
   js: 'text/javascript; charset=utf-8',
@@ -74,23 +76,27 @@ function pathname(request: IncomingMessage): string {
   return new URL(request.url ?? '/', 'http://localhost').pathname
 }
 
-const PanelInput = createParamDecorator(async (_: unknown, context: ExecutionContext): Promise<Input> => {
-  const request = context.switchToHttp().getRequest<IncomingMessage & { params?: { id?: string } }>()
-  if (request.params?.id !== undefined) pathId(request.params.id)
+async function readPanelBody(request: IncomingMessage, type: string, limit: number, tooLarge: string): Promise<string> {
   if (request.headers['x-year-end-letter'] !== '1') fail(403, '请在岁末来信面板中操作')
-  if (request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/json') {
-    fail(415, '请提交 JSON 请求')
-  }
+  if (request.headers['content-type']?.split(';', 1)[0]?.trim().toLowerCase() !== type) fail(415, '请求内容格式不支持')
+  if (Number(request.headers['content-length']) > limit) fail(413, tooLarge)
   const chunks: Buffer[] = []
   let length = 0
   for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8')
     length += buffer.length
-    if (length > 1024 * 1024) fail(413, '所选群聊过多')
+    if (length > limit) fail(413, tooLarge)
     chunks.push(buffer)
   }
+  return Buffer.concat(chunks, length).toString('utf8')
+}
+
+const PanelInput = createParamDecorator(async (_: unknown, context: ExecutionContext): Promise<Input> => {
+  const request = context.switchToHttp().getRequest<IncomingMessage & { params?: { id?: string } }>()
+  if (request.params?.id !== undefined) pathId(request.params.id)
+  const text = await readPanelBody(request, 'application/json', 1024 * 1024, '所选群聊过多')
   try {
-    const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+    const value: unknown = JSON.parse(text)
     if (isRecord(value)) return value
   } catch { /* The response below covers invalid JSON and non-object values. */ }
   fail(400, '请求参数有误')
@@ -141,7 +147,7 @@ class LetterPageController {
 
   private async sendApp(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const origin = this.lifetime.analyticsOrigin
-    const policy = origin ? csp + '; frame-src ' + origin : csp
+    const policy = origin ? csp + "; frame-src 'self' " + origin : csp
     await sendWebFile(new URL('index.html', webRoot), html, request.method === 'HEAD', response, policy)
   }
 
@@ -161,7 +167,7 @@ class LetterPageController {
     const file = await this.service.artifact(id, 'letter')
     const bytes = await readFile(file)
     if (download === '1') response.setHeader('Content-Disposition', "attachment; filename*=UTF-8''" + encodeURIComponent('来信.html'))
-    response.writeHead(200, { 'Content-Type': html })
+    response.writeHead(200, { 'Content-Type': html, 'Content-Security-Policy': letterPolicy })
     response.end(bytes)
   }
 }
@@ -187,9 +193,9 @@ class LetterTaskController {
   }
 
   @Get('state')
-  state(@Req() request: IncomingMessage): LetterState {
+  state(@Req() request: IncomingMessage): Promise<LetterState> {
     assertGet(request)
-    return this.service.state()
+    return this.service.refreshState()
   }
 
   @Get('analytics')
@@ -240,10 +246,18 @@ class LetterTaskController {
     return this.change('export', input)
   }
 
-  @Post('tasks/:id/write')
+  @Post('font')
   @HttpCode(200)
-  write(@Param('id') id: string, @PanelInput() input: Input): Promise<LetterState> {
-    return this.change('write', input, id)
+  async font(@Req() request: IncomingMessage): Promise<LetterState> {
+    assertActive(this.lifetime)
+    const text = await readPanelBody(request, 'text/plain', maxLetterFontImportBytes, '字体来源文件过大')
+    return this.change('font', { text })
+  }
+
+  @Post('tasks/:id/handoff')
+  @HttpCode(200)
+  handoff(@Param('id') id: string, @PanelInput() input: Input): Promise<LetterState> {
+    return this.change('handoff', input, id)
   }
 
   @Post('tasks/:id/cancel')

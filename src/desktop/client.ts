@@ -11,6 +11,7 @@
   }
   type ClientContext = {
     effect(setup: () => () => void): void
+    get?(name: 'uiWorkspace'): { openSession?(sessionId: string): void } | undefined
     slots: Slots
     sidebarRight: { openTab(kind: string): void }
     sidebarRightTabs: {
@@ -76,67 +77,84 @@
         .year-end-letter-entry [role="status"] { margin: 4px 0 0; font-size: 12px; }
       `
 
-      function LetterTab() {
-        const frame = useRef<HTMLIFrameElement | null>(null)
-        useEffect(() => {
-          const origin = window.location.origin
-          if (origin === 'null') return
-          let alive = true
-          let picking = false
+      function createLetterTab(context: ClientContext): Component {
+        return function LetterTab() {
+          const frame = useRef<HTMLIFrameElement | null>(null)
+          useEffect(() => {
+            const origin = window.location.origin
+            if (origin === 'null') return
+            let alive = true
+            let picking = false
 
-          function receive(event: MessageEvent<unknown>) {
-            const target = frame.current?.contentWindow
-            if (!target || event.source !== target || event.origin !== origin) return
-            const data = event.data
-            if (typeof data !== 'object' || data === null || !('type' in data) ||
-                data.type !== 'year-end-letter:pick-directory' || !('requestId' in data) ||
-                typeof data.requestId !== 'string' || !/^[a-z0-9.-]{1,80}$/i.test(data.requestId)) return
+            function receive(event: MessageEvent<unknown>) {
+              const target = frame.current?.contentWindow
+              if (!target || event.source !== target || event.origin !== origin) return
+              const data = event.data
+              if (typeof data !== 'object' || data === null || !('type' in data) || !('requestId' in data) ||
+                  typeof data.requestId !== 'string' || !/^[a-z0-9.-]{1,80}$/i.test(data.requestId)) return
 
-            const { requestId } = data
-            function reply(status: 'picked' | 'cancelled' | 'unavailable' | 'failed', directory?: string) {
-              if (alive && frame.current?.contentWindow === target) {
-                target?.postMessage({ type: 'year-end-letter:directory-result', requestId, status, directory }, origin)
+              const { requestId } = data
+              if (data.type === 'year-end-letter:open-session') {
+                if (!('sessionId' in data) || typeof data.sessionId !== 'string' || !/^[a-z0-9_-]{1,128}$/i.test(data.sessionId)) return
+                let status = 'unavailable'
+                try {
+                  const workspace = context.get?.('uiWorkspace')
+                  if (typeof workspace?.openSession === 'function') {
+                    workspace.openSession(data.sessionId)
+                    status = 'opened'
+                  }
+                } catch {
+                  status = 'failed'
+                }
+                target.postMessage({ type: 'year-end-letter:session-result', requestId, status }, origin)
+                return
               }
-            }
-            const picker = (window as Window & {
-              __DSH_DIRECTORY_PICKER__?: { pick(): Promise<string | null> }
-            }).__DSH_DIRECTORY_PICKER__
-            if (typeof picker?.pick !== 'function') {
-              reply('unavailable')
-              return
-            }
-            if (picking) {
-              reply('failed')
-              return
-            }
-            picking = true
-            void (async () => {
-              try {
-                const directory = await picker.pick()
-                if (directory === null) reply('cancelled')
-                else if (typeof directory === 'string' && directory && directory.length <= 4096 && !/\p{Cc}/u.test(directory)) {
-                  reply('picked', directory)
-                } else reply('failed')
-              } catch {
+              if (data.type !== 'year-end-letter:pick-directory') return
+              function reply(status: 'picked' | 'cancelled' | 'unavailable' | 'failed', directory?: string) {
+                if (alive && frame.current?.contentWindow === target) {
+                  target?.postMessage({ type: 'year-end-letter:directory-result', requestId, status, directory }, origin)
+                }
+              }
+              const picker = (window as Window & {
+                __DSH_DIRECTORY_PICKER__?: { pick(): Promise<string | null> }
+              }).__DSH_DIRECTORY_PICKER__
+              if (typeof picker?.pick !== 'function') {
+                reply('unavailable')
+                return
+              }
+              if (picking) {
                 reply('failed')
-              } finally {
-                picking = false
+                return
               }
-            })()
-          }
-          window.addEventListener('message', receive)
-          return () => {
-            alive = false
-            window.removeEventListener('message', receive)
-          }
-        }, [])
-        return h('iframe', {
-          ref: frame,
-          src: '/dsh/wechat-year-end-letter/',
-          title: label,
-          sandbox: 'allow-scripts allow-forms allow-same-origin allow-downloads allow-modals',
-          style: { display: 'block', width: '100%', height: '100%', minHeight: 0, border: 0 },
-        })
+              picking = true
+              void (async () => {
+                try {
+                  const directory = await picker.pick()
+                  if (directory === null) reply('cancelled')
+                  else if (typeof directory === 'string' && directory && directory.length <= 4096 && !/\p{Cc}/u.test(directory)) {
+                    reply('picked', directory)
+                  } else reply('failed')
+                } catch {
+                  reply('failed')
+                } finally {
+                  picking = false
+                }
+              })()
+            }
+            window.addEventListener('message', receive)
+            return () => {
+              alive = false
+              window.removeEventListener('message', receive)
+            }
+          }, [])
+          return h('iframe', {
+            ref: frame,
+            src: '/dsh/wechat-year-end-letter/',
+            title: label,
+            sandbox: 'allow-scripts allow-forms allow-same-origin allow-downloads allow-modals',
+            style: { display: 'block', width: '100%', height: '100%', minHeight: 0, border: 0 },
+          })
+        }
       }
 
       return {
@@ -166,7 +184,7 @@
             id: tabKind, kind: tabKind, title: () => label, keepMounted: true,
           }))
           context.slots.inject('sidebar.right.pane.tab', () =>
-            context.slots.register({ name: 'sidebar.right.pane.tab', key: tabKind }, LetterTab))
+            context.slots.register({ name: 'sidebar.right.pane.tab', key: tabKind }, createLetterTab(context)))
           context.slots.inject('sidebar.footer.action', () =>
             context.slots.register({ name: 'sidebar.footer.action', id: tabKind }, LetterEntry))
         },

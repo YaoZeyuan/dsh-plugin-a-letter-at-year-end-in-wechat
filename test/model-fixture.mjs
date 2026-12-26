@@ -1,15 +1,30 @@
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 export const name = 'year-end-letter-scripted-model'
 const browserSmoke = !!process.env.YEAR_END_LETTER_PLAYWRIGHT
-export const inject = browserSmoke ? ['llm', 'workspaceRegistry'] : ['llm']
+export const inject = browserSmoke ? ['llm', 'sessions', 'workspaceRegistry'] : ['llm', 'sessions']
 
 const bundled = join(dirname(process.execPath), 'resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-llm/lib/index.js')
 const { LlmAdapter } = await import(pathToFileURL(process.env.DSH_TEST_LLM_ENTRY || bundled).href)
 
+function fixtureRoot() {
+  const data = process.env.YEAR_END_LETTER_SMOKE_DATA
+  const root = data ? dirname(data) : undefined
+  if (!root || !/^dsh-year-end-package-[a-f0-9]{32}$/u.test(basename(root))
+    || process.env.DSH_HOME !== join(root, 'dsh-home') || data !== join(root, 'letter-data')) {
+    throw new Error('请用 run-dsh-smoke.ps1 启动空的临时 DSH 配置')
+  }
+  return root
+}
+
 class LetterFixture extends LlmAdapter {
+  constructor(sessions) {
+    super()
+    this.sessions = sessions
+  }
+
   async listModels(provider) {
     return [{ provider, id: 'scripted', name: '岁末来信验收模型', inputModalities: ['text'] }]
   }
@@ -21,22 +36,14 @@ class LetterFixture extends LlmAdapter {
   async *stream(options) {
     const text = options.messages.flatMap(message => message.content)
       .filter(block => block.type === 'text').map(block => block.text).join('\n')
-    const start = /(?:^|\n)阶段：(摘记|合并|写信)\n/u.exec(text)
     let result
-    if (start) {
-      if (options.tools?.length) throw new Error('写信请求格式有误')
-      const material = JSON.parse(text.slice(start.index + start[0].length))
-      if ((!Array.isArray(material.聊天材料) || !material.聊天材料.length)
-        && (!Array.isArray(material.摘记) || !material.摘记.length)) {
-        throw new Error('写信未收到 TXT 材料')
-      }
-      result = start[1] === '写信'
-        ? '# 岁末来信\n\n这是一封由 DSH 脚本模型根据合成群聊完成的验收来信。'
-        : '摘记里保留了合成群聊的事实和出处。'
+    if (text.includes('收信人："合成账号"') && text.includes('聊天记录/导出索引.txt')) {
+      if (options.purpose === undefined) await this.writeLetter(options.sessionId, text)
+      result = '岁末来信已生成。'
     } else if (text.includes('岁末来信侧栏验收用合成对话')) {
       result = '合成对话已就绪。'
     } else {
-      throw new Error('验收模型只接收固定的合成对话或写信阶段')
+      throw new Error('验收模型只接收固定的合成对话或写信提示词')
     }
     yield { type: 'block-start', index: 0, blockType: 'text' }
     yield { type: 'text-delta', index: 0, text: result }
@@ -44,17 +51,37 @@ class LetterFixture extends LlmAdapter {
     yield { type: 'usage', usage: { inputTokens: 16, outputTokens: 12 } }
     yield { type: 'finish', reason: { kind: 'stop' } }
   }
+
+  async writeLetter(sessionId, text) {
+    const root = fixtureRoot()
+    const directory = this.sessions.get(sessionId)?.header.cwd
+    const tasks = await realpath(join(root, 'letter-data', 'tasks'))
+    const cwd = directory && await realpath(directory)
+    if (!cwd || dirname(cwd) !== tasks || !/^[0-9a-f-]{36}$/u.test(basename(cwd))) {
+      throw new Error('DSH 写信对话没有使用本次测试的任务目录')
+    }
+    const prompt = await readFile(join(cwd, '写信提示词.md'), 'utf8')
+    const index = await readFile(join(cwd, '聊天记录', '导出索引.txt'), 'utf8')
+    const font = await readFile(join(cwd, '来信字体.css'), 'utf8')
+    if (!text.includes(prompt.trim()) || !index.includes('岁末来信') || !font.includes('TsangerJinKai02')) {
+      throw new Error('DSH 写信对话缺少本次测试的提示词、聊天索引或字体')
+    }
+    const temporary = join(cwd, '.验收来信.html')
+    await writeFile(temporary, `<!DOCTYPE html><html lang="zh-CN"><meta charset="utf-8"><title>岁末来信</title>
+<style>${font}\nbody{font-family:'TsangerJinKai02',KaiTi,serif}</style>
+<h1>岁末来信</h1><p>这是一封由 DSH 脚本模型根据合成群聊完成的验收来信。</p></html>`)
+    await rename(temporary, join(cwd, '来信.html'))
+  }
 }
 
 export async function apply(ctx) {
-  ctx.llm.registerAdapter(['year-end-letter-fixture'], new LetterFixture())
+  const root = fixtureRoot()
+  ctx.llm.registerAdapter(['year-end-letter-fixture'], new LetterFixture(ctx.sessions))
   if (!browserSmoke) return
 
   // Pre-register a synthetic workspace in the isolated web profile. A first-use
   // session must never open the host's default workspace or its directory picker.
-  const root = dirname(process.env.YEAR_END_LETTER_SMOKE_DATA)
-  if (!/^dsh-year-end-package-[a-f0-9]{32}$/u.test(basename(root))
-    || process.env.DSH_HOME !== join(root, 'dsh-home') || ctx.workspaceRegistry.list().length) {
+  if (ctx.workspaceRegistry.list().length) {
     throw new Error('请用 run-dsh-smoke.ps1 启动空的临时 DSH 配置')
   }
   const workspace = join(root, 'conversation-fixture')

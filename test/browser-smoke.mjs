@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -11,16 +11,72 @@ assert.ok(playwrightEntry, '请用 run-dsh-smoke.ps1 -PlaywrightEntry 指定本�
 const { chromium } = await import(pathToFileURL(playwrightEntry).href)
 const url = new URL(process.argv[2] || 'http://127.0.0.1:3097')
 assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname))
-const pageUrl = new URL('/wechat-year-end-letter/', url)
+const pageUrl = new URL('/dsh/wechat-year-end-letter/', url)
 const root = await mkdtemp(join(tmpdir(), 'dsh-year-end-browser-'))
-const fixture = await createFixture(root)
+const avatarUrl = 'https://wx.qlogo.cn/fixture-avatar'
+const fixture = await createFixture(root, { avatarUrl })
+const dataLocation = join(root, 'xwechat_files')
+const accountDirectory = join(dataLocation, fixture.source.account)
+const databasePath = join(accountDirectory, 'db_storage')
+await mkdir(accountDirectory, { recursive: true })
+await rename(fixture.source.databasePath, databasePath)
+const manual = process.argv.includes('--manual-source')
 const format = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
 })
 const browser = await chromium.launch({ headless: true, executablePath: process.env.YEAR_END_LETTER_CHROMIUM })
 
+async function seedCurrentConversation(page, rightPane) {
+  const previewName = 'preview-fixture.txt'
+  const previewBody = '原有 DSH 文件预览仍然可读'
+  const selected = page.getByRole('button', { name: '选择工作区', exact: true })
+  await selected.getByText('conversation-fixture', { exact: true }).waitFor()
+  const composer = page.locator('[data-composer-input][contenteditable="true"]').first()
+  await composer.waitFor()
+  const model = page.locator('[data-provider-id="year-end-letter-fixture"][data-model-id="scripted"]')
+  if (!(await model.count())) {
+    await page.getByRole('button', { name: /^(请选择模型|选择模型)/u }).first().click()
+    await page.getByRole('menuitem', { name: /^模型/u }).click()
+    await page.getByRole('menuitemradio', { name: '岁末来信验收模型', exact: true }).click()
+  }
+  await model.first().waitFor()
+  await composer.fill('岁末来信侧栏验收用合成对话')
+  await page.getByRole('button', { name: '发送消息', exact: true }).click()
+  // The response may also become the session title and breadcrumb.
+  await page.getByRole('paragraph').filter({ hasText: /^合成对话已就绪。$/u }).waitFor()
+
+  // Build a native DSH file preview before opening the plugin's own tab.
+  await page.locator('[data-sidebar-right-expand]').click()
+  await rightPane.locator('[data-sidebar-right-guide-entry="files"]').click()
+  await rightPane.locator('[data-files-entry="file"]').getByRole('button', { name: previewName, exact: true }).click()
+  await rightPane.locator('[data-textpreview-url$="/' + previewName + '"]').getByText(previewBody, { exact: true }).waitFor()
+  const previewTab = rightPane.locator('[data-dockkit-tab]').filter({
+    has: page.getByText(previewName, { exact: true }),
+  })
+  await previewTab.waitFor()
+  return { previewTab, previewName, previewBody }
+}
+
 try {
-  const page = await browser.newPage()
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN', serviceWorkers: 'block' })
+  // Only the local DSH server is reachable. Fulfil the synthetic avatar in memory.
+  let avatarRequests = 0
+  await context.route(candidate => candidate.origin !== pageUrl.origin, route => {
+    if (route.request().url() !== avatarUrl) return route.abort()
+    avatarRequests++
+    return route.fulfill({
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="15" fill="green"/></svg>',
+    })
+  })
+  const page = await context.newPage()
+  if (!manual) {
+    // Only the desktop dialog is simulated. The real DSH sidebar, iframe
+    // message exchange and local account discovery run in the installed plugin.
+    await page.addInitScript(directory => {
+      if (window.top === window) window.__DSH_DIRECTORY_PICKER__ = { pick: async () => directory }
+    }, dataLocation)
+  }
   const frontendErrors = []
   const recordError = message => {
     const safe = message.replace(/([?&]token=)[\w-]+/gu, '$1[已隐藏]').slice(0, 300)
@@ -41,16 +97,84 @@ try {
   page.setDefaultTimeout(30_000)
   const home = await page.goto(new URL('/', url).href)
   assert.ok(home?.ok(), 'DSH 首页应可通过本机所有者会话打开')
-  const entry = page.getByRole('link', { name: '岁末来信', exact: true })
+  const entry = page.getByRole('button', { name: '岁末来信', exact: true })
   const welcome = page.getByRole('dialog', { name: /^(预览版说明|Preview Notice)$/u })
+  const rightPane = page.locator('[data-rightbar-col]')
+  const tab = rightPane.locator('[data-dockkit-tab]').filter({
+    has: page.getByText('岁末来信', { exact: true }),
+  })
+  const iframe = rightPane.locator('iframe[title="岁末来信"]')
+  const panel = iframe.contentFrame()
+  async function assertAccountProfile() {
+    const selected = panel.locator('#account label:has(input[type="radio"]:checked)')
+    await selected.getByText('合成账号', { exact: true }).waitFor()
+    await selected.getByText(fixture.source.account, { exact: true }).waitFor()
+    const avatar = selected.locator('.account-avatar img')
+    await avatar.scrollIntoViewIfNeeded()
+    await avatar.waitFor()
+    assert.equal(await avatar.getAttribute('src'), avatarUrl)
+    assert.equal(await avatar.getAttribute('referrerpolicy'), 'no-referrer')
+    const width = await avatar.evaluate(async image => {
+      await image.decode()
+      return image.naturalWidth
+    })
+    assert.equal(width, 32, '已选账号显示的是测试提供的头像')
+    assert.ok(avatarRequests > 0, '测试头像必须由本地拦截器提供')
+  }
+  const composer = page.locator('[data-composer-input][contenteditable="true"]').first()
+  const draft = '验收草稿保留在当前对话'
+  let originalUrl
+  let originalComposer
+  let hasDraft = false
+  let preview
+  async function assertChatPreserved() {
+    assert.equal(page.url(), originalUrl, '打开岁末来信时应保持 DSH 对话的顶层网址')
+    assert.ok(await originalComposer.evaluate(element => element.isConnected), '当前聊天输入控件应继续挂载')
+    if (hasDraft) assert.equal(await composer.textContent(), draft, '打开面板后应保留原有聊天草稿')
+  }
   try {
-    await entry.or(welcome).first().waitFor()
-    if (await welcome.isVisible()) {
-      await welcome.getByRole('button', { name: /^(继续|Continue)$/u }).click()
-      await welcome.waitFor({ state: 'hidden' })
-    }
+    await welcome.getByRole('button', { name: /^(继续|Continue)$/u }).click()
+    await welcome.waitFor({ state: 'hidden' })
+    await entry.waitFor()
+    preview = await seedCurrentConversation(page, rightPane)
+    await composer.waitFor()
+    originalComposer = await composer.elementHandle()
+    await composer.fill(draft)
+    hasDraft = true
+    originalUrl = page.url()
     await entry.click()
-    await page.waitForURL(address => address.pathname === pageUrl.pathname)
+    await tab.waitFor()
+    await iframe.waitFor()
+    assert.equal(new URL(await iframe.getAttribute('src'), page.url()).href, pageUrl.href, '右侧面板使用同源岁末来信页面')
+    await panel.getByText('本机服务未启动').waitFor()
+    assert.equal(await panel.getByRole('link', { name: /返回 DSH/u }).count(), 0, '右侧预览不应显示返回 DSH 的链接')
+    await assertChatPreserved()
+
+    const originalFrame = await iframe.elementHandle()
+    await entry.click()
+    await panel.getByText('本机服务未启动').waitFor()
+    assert.equal(await tab.count(), 1, '重复点击应复用右侧标签')
+    assert.equal(await iframe.count(), 1, '重复点击应复用面板')
+    assert.ok(await originalFrame.evaluate(element => element.isConnected), '重复点击后原面板应继续挂载')
+    await assertChatPreserved()
+
+    await preview.previewTab.click()
+    await rightPane.locator('[data-textpreview-url$="/' + preview.previewName + '"]')
+      .getByText(preview.previewBody, { exact: true }).waitFor()
+    await entry.click()
+    await panel.getByText('本机服务未启动').waitFor()
+    assert.equal(await preview.previewTab.count(), 1, '切换插件后原有 DSH 文件预览应继续保留')
+
+    await rightPane.locator('[data-dockkit-add-tab]').first().click()
+    const otherTab = rightPane.locator('[data-dockkit-tab]').filter({
+      hasNot: page.getByText('岁末来信', { exact: true }),
+    })
+    await otherTab.first().waitFor()
+    const otherTabId = await otherTab.first().getAttribute('data-dockkit-tab')
+    await entry.click()
+    await panel.getByText('本机服务未启动').waitFor()
+    assert.equal(await otherTab.first().getAttribute('data-dockkit-tab'), otherTabId, '原有右侧标签应继续保留')
+    await assertChatPreserved()
   } catch (error) {
     const buttons = (await page.getByRole('button').allTextContents()).map(label => label.trim()).filter(Boolean).slice(0, 25)
     const dialogs = (await page.getByRole('dialog').allTextContents()).map(label => label.trim().slice(0, 300)).slice(0, 3)
@@ -58,43 +182,82 @@ try {
       path: new URL(page.url()).pathname, buttons, dialogs, entryCount: await entry.count(), frontendErrors,
     }), { cause: error })
   }
-  await page.getByText('本机服务未启动').waitFor()
-  await page.getByRole('button', { name: '启动岁末来信' }).click()
-  await page.getByText('添加本机资料', { exact: true }).click()
-  await page.getByLabel('账号标识').fill(fixture.source.account)
-  await page.getByLabel('微信数据库目录（绝对路径）').fill(fixture.source.databasePath)
-  await page.getByRole('button', { name: '添加资料' }).click()
-  await page.getByRole('button', { name: '验证读取' }).click()
-  await page.getByText('验证通过', { exact: true }).waitFor()
+  await panel.getByRole('button', { name: '启动岁末来信' }).click()
+  await panel.getByRole('heading', { name: '微信账号', exact: true }).waitFor()
+  const framePath = () => panel.locator('body').evaluate(() => window.location.pathname)
+  const workspacePath = pageUrl.pathname + 'workspace'
+  assert.equal(await framePath(), workspacePath, '启动后应打开专用工作区路由')
+  if (manual) {
+    await panel.getByText('添加本机资料', { exact: true }).click()
+    await panel.getByLabel('账号标识').fill(fixture.source.account)
+    await panel.getByLabel('微信数据库目录（绝对路径）').fill(databasePath)
+    await panel.getByRole('button', { name: '添加资料' }).click()
+  } else {
+    const [discovery] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).pathname === pageUrl.pathname + 'api/sources/discover'),
+      panel.getByRole('button', { name: '选择微信位置', exact: true }).click(),
+    ])
+    assert.ok(discovery.ok(), '从模拟的桌面目录选择器查找合成账号')
+    assert.deepEqual(discovery.request().postDataJSON(), { location: dataLocation })
+  }
+  await assertAccountProfile()
+  assert.equal(await panel.locator('#ready-account').count(), 0, '展示昵称和头像不等于已验证账号')
+  await panel.getByRole('button', { name: '停止服务', exact: true }).click()
+  await panel.getByText('本机服务未启动').waitFor()
+  const [restarted] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === pageUrl.pathname + 'api/start'),
+    panel.getByRole('button', { name: '启动岁末来信' }).click(),
+  ])
+  const restored = await restarted.json()
+  assert.equal(restored.sources[0].label, '合成账号', '重启后立即显示缓存的昵称')
+  assert.equal(restored.sources[0].avatarUrl, avatarUrl, '重启后立即显示缓存的头像')
+  assert.equal(restored.verified, undefined)
+  await assertAccountProfile()
+  await panel.getByRole('button', { name: '验证读取' }).click()
+  await panel.getByText('验证通过', { exact: true }).waitFor()
   const ranges = letterDateRanges()
-  assert.equal(await page.getByLabel('开始日期').inputValue(), ranges.annual.start)
-  assert.equal(await page.getByLabel('结束日期').inputValue(), ranges.annual.end)
-  await page.getByRole('button', { name: '最近 365 天' }).click()
-  assert.equal(await page.getByLabel('开始日期').inputValue(), ranges.recent.start)
-  assert.equal(await page.getByLabel('结束日期').inputValue(), ranges.recent.end)
-  await page.getByRole('button', { name: '恢复默认日期' }).click()
-  assert.equal(await page.getByLabel('开始日期').inputValue(), ranges.annual.start)
-  await page.getByLabel('开始日期').fill(format.format(fixture.bounds.start))
-  await page.getByLabel('结束日期').fill(format.format(fixture.bounds.end - 1))
-  await page.getByRole('button', { name: '统计本人发言' }).click()
-  await page.getByText('已选 3 个群聊 · 本人发言 98 / 100 条').waitFor({ timeout: 120_000 })
-  assert.equal(await page.locator('#coverage').textContent(), '98%')
-  await page.getByLabel('按本人发言数选择').selectOption('all')
-  assert.equal(await page.locator('#coverage').textContent(), '100%')
-  await page.getByLabel('输入群数').fill('2')
-  await page.getByRole('button', { name: '应用' }).click()
-  await page.getByText('已选 2 个群聊 · 本人发言 80 / 100 条').waitFor()
-  await page.getByRole('checkbox', { name: '测试群 3' }).check()
-  assert.equal(await page.locator('#coverage').textContent(), '98%')
-  await page.getByRole('button', { name: '导出 TXT' }).click()
-  await page.getByText('TXT 已就绪', { exact: true }).waitFor({ timeout: 120_000 })
+  assert.equal(await panel.getByLabel('开始日期').inputValue(), ranges.annual.start)
+  assert.equal(await panel.getByLabel('结束日期').inputValue(), ranges.annual.end)
+  await panel.getByRole('button', { name: '最近 365 天' }).click()
+  assert.equal(await panel.getByLabel('开始日期').inputValue(), ranges.recent.start)
+  assert.equal(await panel.getByLabel('结束日期').inputValue(), ranges.recent.end)
+  await panel.getByRole('button', { name: '恢复默认日期' }).click()
+  assert.equal(await panel.getByLabel('开始日期').inputValue(), ranges.annual.start)
+  await panel.getByLabel('开始日期').fill(format.format(fixture.bounds.start))
+  await panel.getByLabel('结束日期').fill(format.format(fixture.bounds.end - 1))
+  await panel.getByRole('button', { name: '统计本人发言' }).click()
+  await panel.getByText('已选 3 个群聊 · 本人发言 98 / 100 条').waitFor({ timeout: 120_000 })
+  assert.equal(await panel.locator('#coverage').textContent(), '98%')
+  await panel.getByLabel('按本人发言数选择').selectOption('all')
+  assert.equal(await panel.locator('#coverage').textContent(), '100%')
+  await panel.getByLabel('输入群数').fill('2')
+  await panel.getByRole('button', { name: '应用' }).click()
+  await panel.getByText('已选 2 个群聊 · 本人发言 80 / 100 条').waitFor()
+  await panel.getByRole('checkbox', { name: '测试群 3' }).check()
+  assert.equal(await panel.locator('#coverage').textContent(), '98%')
+  await panel.getByRole('button', { name: '导出 TXT' }).click()
+  await panel.getByRole('heading', { name: '任务详情', exact: true }).waitFor({ timeout: 120_000 })
+  const taskPath = await framePath()
+  assert.match(taskPath, /\/tasks\/[0-9a-f-]{36}$/u, '提交导出后应打开当前任务详情路由')
+  await panel.getByText('TXT 已就绪', { exact: true }).waitFor({ timeout: 120_000 })
 
-  await page.getByRole('button', { name: '生成来信' }).click()
-  await page.getByText('已成信', { exact: true }).waitFor({ timeout: 120_000 })
-  const download = await page.getByRole('link', { name: '下载 HTML' }).getAttribute('href')
+  await panel.getByRole('button', { name: '生成来信' }).click()
+  await panel.getByText('已成信', { exact: true }).waitFor({ timeout: 120_000 })
+  const download = await panel.getByRole('link', { name: '下载 HTML' }).getAttribute('href')
   const letter = new URL(download, url)
   letter.search = ''
   const id = letter.pathname.split('/').at(-1)
+  assert.equal(taskPath, pageUrl.pathname + 'tasks/' + id)
+  const frame = await (await iframe.elementHandle()).contentFrame()
+  assert.ok(frame)
+  const reloaded = await frame.goto(new URL(taskPath, url).href)
+  assert.ok(reloaded?.ok(), '任务深链应能直接刷新')
+  await panel.getByRole('heading', { name: '任务详情', exact: true }).waitFor()
+  await panel.getByText('已成信', { exact: true }).waitFor()
+  assert.equal(await framePath(), taskPath)
+  await panel.getByRole('link', { name: '全部任务', exact: true }).click()
+  await panel.getByRole('heading', { name: '写信任务', exact: true }).waitFor()
+  assert.equal(await framePath(), workspacePath)
   const dataDir = process.env.YEAR_END_LETTER_SMOKE_DATA
   if (dataDir) {
     const directory = join(dataDir, 'tasks', id)
@@ -109,14 +272,32 @@ try {
   if (process.argv.includes('--open')) {
     const [response] = await Promise.all([
       page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/' + id + '/open')),
-      page.getByRole('button', { name: '打开来信' }).click(),
+      panel.getByRole('button', { name: '打开来信' }).click(),
     ])
     assert.ok(response.ok(), '系统浏览器打开操作通过')
   }
-  await page.goto(letter.href)
-  await page.getByRole('heading', { name: '岁末来信', exact: true }).first().waitFor()
-  await page.getByText('这是一封由 DSH 脚本模型根据合成群聊完成的验收来信。').waitFor()
-  console.log(JSON.stringify({ taskId: id, fixture: root, groups: 3, coverage: 98, letter: letter.href, sidebar: true,
+  const letterPage = await context.newPage()
+  await letterPage.goto(letter.href)
+  await letterPage.getByRole('heading', { name: '岁末来信', exact: true }).first().waitFor()
+  await letterPage.getByText('这是一封由 DSH 脚本模型根据合成群聊完成的验收来信。').waitFor()
+  await letterPage.close()
+  await assertChatPreserved()
+
+  await tab.hover()
+  await tab.locator('[data-dockkit-tab-close]').click()
+  await tab.waitFor({ state: 'detached' })
+  await iframe.waitFor({ state: 'detached' })
+  await entry.click()
+  await panel.getByText('已成信', { exact: true }).waitFor()
+  await assertAccountProfile()
+  assert.equal(await tab.count(), 1)
+  assert.equal(await iframe.count(), 1)
+  await assertChatPreserved()
+
+  console.log(JSON.stringify({ taskId: id, fixture: root, groups: 3, coverage: 98, letter: letter.href,
+    source: manual ? 'manual' : 'mocked-desktop-directory-picker',
+    profileBeforeVerify: true, profileAfterRestart: true, avatar: 'intercepted-fixture',
+    sidebar: true, panelReopen: true, draftPreserved: hasDraft, previewPreserved: true, taskRoute: taskPath,
     opened: process.argv.includes('--open') }))
 } finally {
   await browser.close()

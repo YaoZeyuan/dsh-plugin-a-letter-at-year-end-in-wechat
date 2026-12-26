@@ -460,8 +460,7 @@ export class SqlcipherReader {
     this.open('session/session.db', db => db.prepare('SELECT username FROM SessionTable LIMIT 1').get())
   }
 
-  verifyGroupSource() {
-    this.check()
+  ownerProfile() {
     const folder = basename(basename(this.root).toLowerCase() === 'db_storage' ? dirname(this.root) : this.root)
     if (/^wxid_/i.test(folder)) {
       const account = folder.replace(/^(wxid_.+)_[a-f0-9]{4}$/i, '$1')
@@ -473,11 +472,19 @@ export class SqlcipherReader {
     const profile = owner && this.open('contact/contact.db', db =>
       db.prepare<string[], Row>(`SELECT username, ${contactFields(db)} FROM contact WHERE username COLLATE BINARY=? LIMIT 1`).get(owner))
     if (!profile) throw new ReaderError(422, '本机资料中找不到所填微信账号，请核对本机账号标识')
+    const contact = asContact(owner, profile)
+    return { label: contact.original_name || contact.name, account: owner,
+      ...(contact.avatar_url ? { avatarUrl: contact.avatar_url } : {}) }
+  }
+
+  verifyGroupSource() {
+    this.check()
+    const profile = this.ownerProfile()
     const shards = this.#messageShards()
     for (const shard of shards) {
       this.open(`message/${shard}`, db => db.prepare("SELECT name FROM sqlite_master WHERE type='table' LIMIT 1").get())
     }
-    return { label: asContact(owner, profile).name, account: owner, shards: shards.length }
+    return { ...profile, shards: shards.length }
   }
 
   ownerUsername() {

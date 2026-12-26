@@ -11,10 +11,10 @@ import { ExpressAdapter } from '@nestjs/platform-express'
 import type { LetterState } from './contracts.js'
 import { fail, isId, isRecord, LetterService } from './service.js'
 
-export const PREFIX = '/wechat-year-end-letter'
+export const PREFIX = '/dsh/wechat-year-end-letter'
 const webRoot = new URL('./web/', import.meta.url)
 const html = 'text/html; charset=utf-8'
-const csp = "default-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'self'"
+const csp = "default-src 'self'; img-src 'self' https://qlogo.cn https://*.qlogo.cn https://qpic.cn https://*.qpic.cn; form-action 'self'; base-uri 'none'; frame-ancestors 'self'"
 const missing = '找不到这个岁末来信页面'
 const assetTypes: Readonly<Record<string, string | undefined>> = {
   js: 'text/javascript; charset=utf-8',
@@ -121,6 +121,22 @@ class LetterPageController {
       return
     }
     if (path !== PREFIX + '/') fail(404, missing)
+    await this.sendApp(request, response)
+  }
+
+  @Get('workspace')
+  async workspace(@Req() request: IncomingMessage, @Res() response: ServerResponse): Promise<void> {
+    if (pathname(request) !== PREFIX + '/workspace') fail(404, missing)
+    await this.sendApp(request, response)
+  }
+
+  @Get('tasks/:id')
+  async task(@Param('id') id: string, @Req() request: IncomingMessage, @Res() response: ServerResponse): Promise<void> {
+    if (pathname(request) !== PREFIX + '/tasks/' + pathId(id)) fail(404, missing)
+    await this.sendApp(request, response)
+  }
+
+  private async sendApp(request: IncomingMessage, response: ServerResponse): Promise<void> {
     await sendWebFile(new URL('index.html', webRoot), html, request.method === 'HEAD', response)
   }
 
@@ -187,6 +203,12 @@ class LetterTaskController {
   @HttpCode(200)
   sources(@PanelInput() input: Input): Promise<LetterState> {
     return this.change('sources', input)
+  }
+
+  @Post('sources/discover')
+  @HttpCode(200)
+  discover(@PanelInput() input: Input): Promise<LetterState> {
+    return this.change('discover', input)
   }
 
   @Post('verify')

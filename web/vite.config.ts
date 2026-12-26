@@ -4,7 +4,7 @@ import { defineConfig } from 'vite'
 
 export default defineConfig({
   root: fileURLToPath(new URL('.', import.meta.url)),
-  base: '/wechat-year-end-letter/',
+  base: '/dsh/wechat-year-end-letter/',
   plugins: [vue()],
   build: {
     outDir: fileURLToPath(new URL('../dist/web', import.meta.url)),

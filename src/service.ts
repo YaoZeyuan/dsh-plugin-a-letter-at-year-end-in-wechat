@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises'
-import { isAbsolute, join } from 'node:path'
+import { isAbsolute, join, normalize } from 'node:path'
+import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
 import { renderLetter } from './letter-html.js'
-import { discoverSources } from './local-sources.js'
+import { discoverSources, discoverSourcesAt } from './local-sources.js'
 import type {
-  AnnualBounds, ExportProgress, LetterInput, LetterState, RankGroup, RankJob, RankProgress, Source,
+  AccountProfile, AnnualBounds, ExportProgress, LetterInput, LetterState, RankGroup, RankJob, RankProgress, Source,
   StoredSource, Task, TaskSummary,
 } from './contracts.js'
 
@@ -32,6 +33,20 @@ function sourceValues(input: Record<string, unknown>): Source {
   const manifestPath = input.manifestPath ? requiredText(input.manifestPath, 4096, '读取清单') : undefined
   if (!isAbsolute(databasePath) || (manifestPath && !isAbsolute(manifestPath))) fail(422, '请填写本机资料的绝对路径')
   return { account, databasePath, manifestPath }
+}
+
+function sourcePathKey(path: string): string {
+  const normalized = normalize(path)
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+function accountProfile(value: unknown): AccountProfile | undefined {
+  if (!isRecord(value) || typeof value.label !== 'string') return
+  const label = value.label.trim()
+  if (!label || label.length > 256 || /[\x00-\x1F]/u.test(label)) return
+  const avatarUrl = typeof value.avatarUrl === 'string' && value.avatarUrl.length <= 4096
+    ? avatarResource(value.avatarUrl) : ''
+  return { label, ...(avatarUrl ? { avatarUrl } : {}) }
 }
 
 function calendarDate(value: unknown): number {
@@ -131,7 +146,8 @@ interface WorkOptions<Progress> {
 }
 
 interface Backend {
-  verifySource(source: Source, options: { signal: AbortSignal }): Promise<{ label: string }>
+  verifySource(source: Source, options: { signal: AbortSignal }): Promise<AccountProfile>
+  readProfile?(source: Source, options: { signal: AbortSignal }): Promise<AccountProfile | undefined>
   rankGroups(source: Source, bounds: AnnualBounds, options: WorkOptions<RankProgress>): Promise<RankGroup[]>
   exportGroups(source: Source, bounds: AnnualBounds, groups: RankGroup[], target: string,
     options: WorkOptions<ExportProgress>): Promise<unknown>
@@ -158,6 +174,11 @@ export class LetterService {
   #discover: NonNullable<ServiceOptions['discover']>
   #discovered: StoredSource[] = []
   #sources: StoredSource[] = []
+  #profiles = new Map<string, AccountProfile>()
+  #profileScan?: AbortController
+  #profilePending = 0
+  #profileLookups = Promise.resolve()
+  #profileWrites = Promise.resolve()
   #tasks = new Map<string, Task>()
   #selected: string | undefined
   #verified: LetterState['verified']
@@ -192,8 +213,48 @@ export class LetterService {
   }
 
   #accounts() {
-    const configured = new Set(this.#sources.map(source => source.databasePath.toLowerCase()))
-    return [...this.#sources, ...this.#discovered.filter(source => !configured.has(source.databasePath.toLowerCase()))]
+    const configured = new Set(this.#sources.map(source => sourcePathKey(source.databasePath)))
+    return [...this.#sources, ...this.#discovered.filter(source => !configured.has(sourcePathKey(source.databasePath)))]
+  }
+
+  async #loadProfiles() {
+    await this.#profileWrites
+    const saved = await readJson(join(this.#root, 'account-profiles.json'), {}).catch(() => ({}))
+    this.#profiles.clear()
+    if (!isRecord(saved)) return
+    for (const [id, value] of Object.entries(saved)) {
+      const profile = accountProfile(value)
+      if (isId(id) && profile) this.#profiles.set(id, profile)
+    }
+  }
+
+  #rememberProfile(source: StoredSource, value: unknown) {
+    const found = accountProfile(value)
+    if (!found || (found.label === source.account && !found.avatarUrl)) return
+    const previous = this.#profiles.get(source.id)
+    const profile = { ...previous, ...found }
+    if (profile.label === previous?.label && profile.avatarUrl === previous?.avatarUrl) return
+    this.#profiles.set(source.id, profile)
+    this.#profileWrites = this.#profileWrites.then(() =>
+      save(join(this.#root, 'account-profiles.json'), JSON.stringify(Object.fromEntries(this.#profiles), null, 2) + '\n'),
+    ).catch(() => {})
+  }
+
+  #queueProfiles(sources: StoredSource[]) {
+    const signal = this.#profileScan?.signal
+    const { readProfile } = this.#backend
+    if (!signal || !readProfile) return
+    for (const source of sources) {
+      if (this.#profiles.has(source.id)) continue
+      this.#profilePending++
+      this.#profileLookups = this.#profileLookups.then(async () => {
+        if (signal.aborted || this.#profiles.has(source.id)) return
+        const profile = await readProfile(source, { signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) })
+        if (!signal.aborted && !this.#profiles.has(source.id)) this.#rememberProfile(source, profile)
+      }).catch(() => {}).finally(() => {
+        if (this.#profileScan?.signal === signal) this.#profilePending--
+      })
+    }
   }
 
   #source() {
@@ -223,7 +284,10 @@ export class LetterService {
         ({ id, title, status, stage, progress, error, hasMaterials, hasLetter, createdAt })) : []
     return {
       running: this.#running,
-      sources: this.#running ? this.#accounts().map(({ id, account, label }) => ({ id, account, label })) : [],
+      profileLoading: this.#profilePending > 0,
+      sources: this.#running ? this.#accounts().map(({ id, account, label }) => ({
+        id, account, label, ...this.#profiles.get(id),
+      })) : [],
       selectedId: this.#selected, verified, validating: this.#validating, rank: this.#rank, tasks,
     }
   }
@@ -235,6 +299,7 @@ export class LetterService {
     if (!Array.isArray(sources)) fail(422, '本机账号配置格式无效')
     this.#sources = sources.map(readStoredSource).filter(source => source !== undefined)
     this.#discovered = await this.#discover()
+    await this.#loadProfiles()
     this.#tasks.clear()
     const entries = await readdir(join(this.#root, 'tasks'), { withFileTypes: true })
     for (const entry of entries) {
@@ -254,9 +319,14 @@ export class LetterService {
       this.#tasks.set(task.id, task)
     }
     this.#running = true
+    this.#profileScan = new AbortController()
+    this.#queueProfiles(this.#accounts())
   }
 
   async #stop() {
+    this.#profileScan?.abort()
+    this.#profileScan = undefined
+    this.#profilePending = 0
     const active = this.#active
     if (active) {
       active.controller.abort()
@@ -264,6 +334,7 @@ export class LetterService {
     }
     this.#running = false
     this.#selected = this.#rank = this.#verified = undefined
+    await this.#profileWrites
   }
 
   async #addSource(input: Record<string, unknown>): Promise<void> {
@@ -281,6 +352,35 @@ export class LetterService {
     }
     this.#selected = source.id
     this.#verified = this.#rank = undefined
+    this.#queueProfiles([source])
+  }
+
+  async #discoverAt(input: Record<string, unknown>): Promise<void> {
+    this.#idle()
+    const location = requiredText(input.location, 4096, '微信位置')
+    if (!isAbsolute(location)) fail(422, '请选择本机微信的绝对路径')
+    const detected = await discoverSourcesAt(location)
+    if (!detected.length) fail(404, '该位置未找到支持的微信消息库。请选择微信设置中的文件管理目录，或手动添加资料。')
+
+    const known = new Set(this.#sources.map(source => sourcePathKey(source.databasePath)))
+    const additions: StoredSource[] = []
+    for (const source of detected) {
+      const key = sourcePathKey(source.databasePath)
+      if (known.has(key)) continue
+      known.add(key)
+      additions.push(source)
+    }
+    if (additions.length) {
+      const sources = [...this.#sources, ...additions]
+      await save(join(this.#root, 'sources.json'), JSON.stringify(sources, null, 2) + '\n')
+      this.#sources = sources
+    }
+    const firstPath = sourcePathKey(detected[0].databasePath)
+    const matching = this.#sources.filter(source => sourcePathKey(source.databasePath) === firstPath)
+    this.#selected = (matching.find(source => source.id === this.#selected) ?? matching[0]).id
+    if (this.#verified?.id !== this.#selected) this.#verified = this.#rank = undefined
+    const paths = new Set(detected.map(source => sourcePathKey(source.databasePath)))
+    this.#queueProfiles(this.#sources.filter(source => paths.has(sourcePathKey(source.databasePath))))
   }
 
   async #verify(id: unknown): Promise<void> {
@@ -297,7 +397,8 @@ export class LetterService {
     this.#validating = true
     try {
       const verified = await this.#backend.verifySource(source, { signal: AbortSignal.timeout(30_000) })
-      this.#verified = { id: source.id, label: verified.label || source.label }
+      this.#rememberProfile(source, verified)
+      this.#verified = { id: source.id, label: this.#profiles.get(source.id)?.label || verified.label || source.label }
     } catch (error) {
       fail(422, message(error, '无法读取该账号的本机资料'))
     } finally {
@@ -412,6 +513,7 @@ export class LetterService {
       else {
         this.#session()
         if (action === 'sources') await this.#addSource(input)
+        else if (action === 'discover') await this.#discoverAt(input)
         else if (action === 'verify') await this.#verify(input.id)
         else if (action === 'rank') this.#rankGroups(input)
         else if (action === 'export') await this.#export(input)

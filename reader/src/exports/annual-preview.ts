@@ -2,7 +2,7 @@ import { fork, type ChildProcess } from 'node:child_process'
 import type { Source } from '../reader/source.js'
 import { ReaderError } from '../shared/input.js'
 import type { AnnualBounds } from './annual-export-worker.js'
-import type { AnnualRankInput, AnnualRankMessage, AnnualRankPlan, VerifiedSource } from './annual-rank-worker.js'
+import type { AnnualRankInput, AnnualRankMessage, AnnualRankPlan } from './annual-rank-worker.js'
 import { maxAnnualReadProcesses, reserveAnnualReadSlots } from './annual-read-slots.js'
 
 type Start = () => ChildProcess
@@ -53,21 +53,33 @@ function runWorker(input: AnnualRankInput, start: Start, signal: AbortSignal, ab
   })
 }
 
-export async function verifyLocalSource(source: Source, signal: AbortSignal) {
+async function readAccountSource<T>(
+  source: Source, signal: AbortSignal, mode: 'verify' | 'profile', read: (reply: WorkerReply) => T | undefined,
+) {
   const cancel = new AbortController()
   const active = AbortSignal.any([signal, cancel.signal])
   const slots = await reserveAnnualReadSlots(1, active)
-  let result: VerifiedSource | undefined
+  const subject = mode === 'verify' ? '本机账号验证' : '本机账号资料'
+  let result: T | undefined
   try {
-    await runWorker({ ...source, mode: 'verify' }, defaultStart, active, error => cancel.abort(error), reply => {
-      if (reply.type !== 'verified' || result) throw new ReaderError(502, '本机账号验证结果无效')
-      result = reply.source
+    await runWorker({ ...source, mode }, defaultStart, active, error => cancel.abort(error), reply => {
+      const value = read(reply)
+      if (value === undefined || result !== undefined) throw new ReaderError(502, subject + '结果无效')
+      result = value
     })
-    if (!result) throw new ReaderError(502, '本机账号验证未返回结果')
+    if (result === undefined) throw new ReaderError(502, subject + '未返回结果')
     return result
   } finally {
     slots.release()
   }
+}
+
+export function verifyLocalSource(source: Source, signal: AbortSignal) {
+  return readAccountSource(source, signal, 'verify', reply => reply.type === 'verified' ? reply.source : undefined)
+}
+
+export function readLocalAccountProfile(source: Source, signal: AbortSignal) {
+  return readAccountSource(source, signal, 'profile', reply => reply.type === 'profile' ? reply.source : undefined)
 }
 
 /** Count only owner messages with disjoint shards, sharing the supplied snapshot of account and dates. */

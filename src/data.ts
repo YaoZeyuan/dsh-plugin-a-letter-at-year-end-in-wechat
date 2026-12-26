@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { lstat, rename, rm } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
-import { runAnnualPreview, verifyLocalSource } from '../reader/dist/exports/annual-preview.js'
+import { readLocalAccountProfile, runAnnualPreview, verifyLocalSource } from '../reader/dist/exports/annual-preview.js'
 import { runAnnualExport, type AnnualSession, type AnnualWorkerMessage } from '../reader/dist/exports/annual-export-worker.js'
 import { ReaderError } from '../reader/dist/shared/input.js'
 import type { AnnualBounds, ExportProgress, RankGroup, RankProgress, Source } from './contracts.js'
@@ -60,6 +60,10 @@ async function ensureAbsent(path: string) {
 
 export async function verifySource(source: Source, { signal = new AbortController().signal }: VerifySourceOptions = {}) {
   return verifyLocalSource(checkedSource(source), signal)
+}
+
+export async function readProfile(source: Source, { signal = new AbortController().signal }: VerifySourceOptions = {}) {
+  return readLocalAccountProfile(checkedSource(source), signal)
 }
 
 export async function rankGroups(source: Source, bounds: AnnualBounds, {

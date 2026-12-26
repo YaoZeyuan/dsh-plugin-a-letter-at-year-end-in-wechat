@@ -1,20 +1,33 @@
 ;(() => {
   type FooterProps = { wide: boolean }
-  type ElementFactory = (tag: 'a', attributes: Record<string, string>, label: string) => unknown
+  type ElementFactory = (tag: string, attributes: Record<string, unknown> | null, ...children: unknown[]) => unknown
   type Component = (props: FooterProps) => unknown
+  type SlotOptions =
+    | { name: 'sidebar.footer.action'; id: string }
+    | { name: 'sidebar.right.pane.tab'; key: string }
   type Slots = {
-    inject(name: 'sidebar.footer.action', register: () => () => void): void
-    register(
-      options: { name: 'sidebar.footer.action'; id: string },
-      component: Component,
-    ): () => void
+    inject(name: SlotOptions['name'], register: () => () => void): void
+    register(options: SlotOptions, component: Component): () => void
+  }
+  type ClientContext = {
+    effect(setup: () => () => void): void
+    slots: Slots
+    sidebarRight: { openTab(kind: string): void }
+    sidebarRightTabs: {
+      register(definition: { id: string; kind: string; title(): string; keepMounted: boolean }): () => void
+    }
   }
   type Loader = {
     load(module: {
       id: string
-      factory(require: (id: 'react') => { createElement: ElementFactory }): {
-        inject: ['slots']
-        apply(context: { slots: Slots }): void
+      factory(require: (id: 'react') => {
+        createElement: ElementFactory
+        useState(initial: string): [string, (value: string) => void]
+        useRef<T>(initial: T): { current: T }
+        useEffect(setup: () => void | (() => void), dependencies: readonly unknown[]): void
+      }): {
+        inject: ['slots', 'sidebarRight', 'sidebarRightTabs']
+        apply(context: ClientContext): void
       }
     }): void
   }
@@ -24,20 +37,138 @@
   loader.load({
     id: 'dsh-plugin-a-letter-at-year-end-in-wechat',
     factory(require) {
-      const { createElement } = require('react')
+      const { createElement: h, useState, useRef, useEffect } = require('react')
       const label = '岁末来信'
-      function LetterLink({ wide }: FooterProps) {
-        return createElement('a', {
-          href: '/wechat-year-end-letter/',
+      const tabKind = 'wechat-year-end-letter'
+      const sidebarCss = `
+        div:has(> [data-slot="sidebar.footer.action"] .year-end-letter-entry[data-wide]) {
+          flex-wrap: wrap;
+        }
+        .year-end-letter-entry {
+          box-sizing: border-box;
+          min-width: 0;
+          padding-block: 4px;
+        }
+        .year-end-letter-entry[data-wide] {
+          flex: 0 0 100%;
+          padding-inline: calc(var(--dsh-sidebar-paint-inset, 10px) + 1px);
+        }
+        .year-end-letter-entry button {
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          box-sizing: border-box;
+          width: 100%;
+          min-height: 30px;
+          padding: 3px 7px;
+          border-radius: var(--dsw-radius-md, 8px);
+          background: light-dark(#e8f5ee, #233b30);
+          border: 1px solid light-dark(#a6c9b6, #557c66);
+          color: light-dark(#245540, #bcf0d2);
+          font: inherit;
+          font-weight: 600;
+          line-height: 1.2;
+          white-space: nowrap;
+          cursor: pointer;
+        }
+        .year-end-letter-entry[data-wide] button { min-height: 38px; }
+        .year-end-letter-entry button:hover { background: light-dark(#dceee3, #2b483b); }
+        .year-end-letter-entry [role="status"] { margin: 4px 0 0; font-size: 12px; }
+      `
+
+      function LetterTab() {
+        const frame = useRef<HTMLIFrameElement | null>(null)
+        useEffect(() => {
+          const origin = window.location.origin
+          if (origin === 'null') return
+          let alive = true
+          let picking = false
+
+          function receive(event: MessageEvent<unknown>) {
+            const target = frame.current?.contentWindow
+            if (!target || event.source !== target || event.origin !== origin) return
+            const data = event.data
+            if (typeof data !== 'object' || data === null || !('type' in data) ||
+                data.type !== 'year-end-letter:pick-directory' || !('requestId' in data) ||
+                typeof data.requestId !== 'string' || !/^[a-z0-9.-]{1,80}$/i.test(data.requestId)) return
+
+            const { requestId } = data
+            function reply(status: 'picked' | 'cancelled' | 'unavailable' | 'failed', directory?: string) {
+              if (alive && frame.current?.contentWindow === target) {
+                target?.postMessage({ type: 'year-end-letter:directory-result', requestId, status, directory }, origin)
+              }
+            }
+            const picker = (window as Window & {
+              __DSH_DIRECTORY_PICKER__?: { pick(): Promise<string | null> }
+            }).__DSH_DIRECTORY_PICKER__
+            if (typeof picker?.pick !== 'function') {
+              reply('unavailable')
+              return
+            }
+            if (picking) {
+              reply('failed')
+              return
+            }
+            picking = true
+            void (async () => {
+              try {
+                const directory = await picker.pick()
+                if (directory === null) reply('cancelled')
+                else if (typeof directory === 'string' && directory && directory.length <= 4096 && !/\p{Cc}/u.test(directory)) {
+                  reply('picked', directory)
+                } else reply('failed')
+              } catch {
+                reply('failed')
+              } finally {
+                picking = false
+              }
+            })()
+          }
+          window.addEventListener('message', receive)
+          return () => {
+            alive = false
+            window.removeEventListener('message', receive)
+          }
+        }, [])
+        return h('iframe', {
+          ref: frame,
+          src: '/dsh/wechat-year-end-letter/',
           title: label,
-          'aria-label': label,
-        }, wide ? label : '来信')
+          sandbox: 'allow-scripts allow-forms allow-same-origin allow-downloads allow-modals',
+          style: { display: 'block', width: '100%', height: '100%', minHeight: 0, border: 0 },
+        })
       }
+
       return {
-        inject: ['slots'],
+        inject: ['slots', 'sidebarRight', 'sidebarRightTabs'],
         apply(context) {
+          function LetterEntry({ wide }: FooterProps) {
+            const [error, setError] = useState('')
+            return h('div', { className: 'year-end-letter-entry', 'data-wide': wide ? '' : undefined },
+              h('style', null, sidebarCss),
+              h('button', {
+                type: 'button',
+                title: error || label,
+                'aria-label': label,
+                onClick() {
+                  try {
+                    context.sidebarRight.openTab(tabKind)
+                    setError('')
+                  } catch {
+                    setError('请先按Ctrl+N，再来点我吧')
+                  }
+                },
+              }, wide ? label : '来信'),
+              error && wide ? h('p', { role: 'status' }, error) : null)
+          }
+
+          context.effect(() => context.sidebarRightTabs.register({
+            id: tabKind, kind: tabKind, title: () => label, keepMounted: true,
+          }))
+          context.slots.inject('sidebar.right.pane.tab', () =>
+            context.slots.register({ name: 'sidebar.right.pane.tab', key: tabKind }, LetterTab))
           context.slots.inject('sidebar.footer.action', () =>
-            context.slots.register({ name: 'sidebar.footer.action', id: 'wechat-year-end-letter' }, LetterLink))
+            context.slots.register({ name: 'sidebar.footer.action', id: tabKind }, LetterEntry))
         },
       }
     },

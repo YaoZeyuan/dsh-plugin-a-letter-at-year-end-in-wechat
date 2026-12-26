@@ -1,10 +1,33 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { exportGroups, rankGroups, verifySource } from '../dist/data.js'
+import Database from 'better-sqlite3-multiple-ciphers'
+import { exportGroups, rankGroups, readProfile, verifySource } from '../dist/data.js'
 import { createFixture } from './data-fixture.mjs'
+
+test('reads only the owner profile from a contact-only source with an account folder suffix', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'letter-contact-only-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const account = 'wxid_fixture_abcd'
+  const databasePath = join(root, account, 'db_storage')
+  const contactDir = join(databasePath, 'contact')
+  await mkdir(contactDir, { recursive: true })
+  const avatarUrl = 'https://wx.qlogo.cn/owner-profile'
+  const contacts = new Database(join(contactDir, 'contact.db'))
+  try {
+    contacts.exec('CREATE TABLE contact (username TEXT, nick_name TEXT, remark TEXT, small_head_url TEXT)')
+    const add = contacts.prepare('INSERT INTO contact VALUES (?, ?, ?, ?)')
+    add.run('wxid_other', '其他联系人', '', '')
+    add.run('wxid_fixture', '本人昵称', '联系人备注', avatarUrl)
+  } finally {
+    contacts.close()
+  }
+  const source = { account, databasePath }
+  assert.deepEqual(await readProfile(source), { account: 'wxid_fixture', label: '本人昵称', avatarUrl })
+  await assert.rejects(verifySource(source))
+})
 
 test('exports only selected groups from validated databases across two message shards', { timeout: 30_000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), 'letter-data-'))

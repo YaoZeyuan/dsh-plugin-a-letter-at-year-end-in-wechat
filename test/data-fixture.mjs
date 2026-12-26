@@ -3,7 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import Database from 'better-sqlite3-multiple-ciphers'
 
-export async function createFixture(dir, { encrypted = false } = {}) {
+export async function createFixture(dir, { encrypted = false, avatarUrl } = {}) {
   const account = 'fixture-owner'
   const year = Number(new Intl.DateTimeFormat('en', { year: 'numeric', timeZone: 'Asia/Shanghai' }).format(Date.now()))
   const start = Date.parse(year + '-01-01T00:00:00+08:00')
@@ -41,6 +41,10 @@ export async function createFixture(dir, { encrypted = false } = {}) {
     insert.run('fixture-friend', '同行者', '', '')
     for (const { id, name } of expected) insert.run(id, name, '', '')
     insert.run('fixture-no-owner@chatroom', '旁听群', '', '')
+    if (avatarUrl) {
+      db.exec('ALTER TABLE contact ADD COLUMN small_head_url TEXT')
+      db.prepare('UPDATE contact SET small_head_url = ? WHERE username = ?').run(avatarUrl, account)
+    }
   })
   await create('session/session.db', db => {
     db.exec('CREATE TABLE SessionTable (username TEXT, last_timestamp INTEGER)')

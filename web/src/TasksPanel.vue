@@ -1,10 +1,13 @@
 <script setup lang="ts">
+import { computed } from 'vue'
+import { RouterLink } from 'vue-router'
 import type { TaskSummary } from '../../src/contracts.js'
 import { ROOT, taskActive, type TaskAction } from './api.js'
 import { count, dateTime, kilobytes } from './format.js'
 
-defineProps<{ tasks: readonly TaskSummary[]; busy: boolean; submitting: boolean }>()
+const props = defineProps<{ tasks: readonly TaskSummary[]; verified: boolean; busy: boolean; submitting: boolean; taskId?: string }>()
 const emit = defineEmits<{ action: [id: string, action: TaskAction] }>()
+const visible = computed(() => props.taskId ? props.tasks.filter(task => task.id === props.taskId) : props.tasks)
 
 const labels: Record<TaskSummary['status'], string> = {
   exporting: '正在导出', ready: 'TXT 已就绪', writing: '正在写信',
@@ -45,13 +48,22 @@ function download(task: TaskSummary) {
 <template>
   <section class="panel tasks" aria-labelledby="tasks-heading">
     <div class="heading-row">
-      <h2 id="tasks-heading">写信任务</h2>
+      <h2 id="tasks-heading">{{ taskId ? '任务详情' : '写信任务' }}</h2>
+      <RouterLink v-if="taskId" class="text-link" :to="{ name: 'workspace' }">全部任务</RouterLink>
     </div>
-    <p v-if="!tasks.length" id="no-tasks" class="empty">导出后，可以在这里生成并打开来信。</p>
-    <ol id="task-list" class="task-list">
-      <li v-for="task in tasks" :key="task.id" class="task">
+    <p v-if="!visible.length" id="no-tasks" class="empty">
+      {{ !taskId ? '导出后，可以在这里生成并打开来信。'
+        : verified ? '当前账号没有这项任务。' : '验证本机账号后可查看这项任务。' }}
+    </p>
+    <ol v-else id="task-list" class="task-list">
+      <li v-for="task in visible" :key="task.id" class="task">
         <div class="task-heading">
-          <h3 data-task-title>{{ task.title || '岁末来信' }}</h3>
+          <h3 data-task-title>
+            <RouterLink v-if="!taskId" :to="{ name: 'task', params: { taskId: task.id } }">
+              {{ task.title || '岁末来信' }}
+            </RouterLink>
+            <template v-else>{{ task.title || '岁末来信' }}</template>
+          </h3>
           <span class="task-status" data-task-status :data-status="task.status">{{ labels[task.status] || '处理中' }}</span>
         </div>
         <time class="task-time" data-task-time :datetime="task.createdAt">{{ timestamp(task) }}</time>

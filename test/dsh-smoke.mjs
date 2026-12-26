@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -7,9 +7,13 @@ import { createFixture } from './data-fixture.mjs'
 
 const url = new URL(process.argv[2] || 'http://127.0.0.1:3088')
 assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname), '使用本机 DSH 服务')
-const base = '/wechat-year-end-letter'
+const base = '/dsh/wechat-year-end-letter'
 const root = await mkdtemp(join(tmpdir(), 'dsh-year-end-smoke-'))
 const fixture = await createFixture(root)
+const dataLocation = join(root, 'xwechat_files')
+const accountDirectory = join(dataLocation, fixture.source.account)
+await mkdir(accountDirectory, { recursive: true })
+await rename(fixture.source.databasePath, join(accountDirectory, 'db_storage'))
 const format = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
 })
@@ -46,10 +50,13 @@ assert.ok(script, '须加载 Vue 构建产物')
 const scriptPath = new URL(script, new URL(base + '/', url)).pathname
 assert.ok(scriptPath.startsWith(base + '/assets/'))
 assert.ok((await request(scriptPath.slice(base.length))).length > 0)
+assert.match(await request('/workspace'), /岁末来信/u)
 assert.equal((await request('/api/state')).running, false)
 assert.equal((await request('/api/start', {})).running, true)
-const added = await request('/api/sources', fixture.source)
+const added = await request('/api/sources/discover', { location: dataLocation })
 assert.equal(added.sources.length, 1)
+assert.equal(added.sources[0].account, fixture.source.account)
+assert.equal(added.verified, undefined)
 assert.equal((await request('/api/verify', { id: added.selectedId })).verified.id, added.selectedId)
 await request('/api/rank', { start, end })
 const rank = await watch(state => state.rank, '统计群聊发言失败')
@@ -59,6 +66,7 @@ assert.ok(rank.progress.total >= 2)
 const groupIds = rank.groups.map(group => group.id)
 const submitted = await request('/api/export', { rankId: rank.id, groupIds })
 const id = submitted.tasks[0].id
+assert.match(await request('/tasks/' + id), /岁末来信/u)
 const ready = await watch(state => state.tasks.find(task => task.id === id), '导出失败')
 assert.equal(ready.hasMaterials, true)
 if (process.env.YEAR_END_LETTER_SMOKE_DATA) {

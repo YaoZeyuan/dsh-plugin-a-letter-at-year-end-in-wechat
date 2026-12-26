@@ -9,7 +9,10 @@ export interface AccountSummary {
   id: string
   account: string
   label: string
+  avatarUrl?: string
 }
+
+export type AccountProfile = Pick<AccountSummary, 'label' | 'avatarUrl'>
 
 export interface StoredSource extends Source, AccountSummary {}
 
@@ -80,6 +83,7 @@ export interface Task extends TaskSummary {
 
 export interface LetterState {
   running: boolean
+  profileLoading: boolean
   sources: AccountSummary[]
   selectedId?: string
   verified?: Pick<AccountSummary, 'id' | 'label'>

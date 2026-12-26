@@ -1,6 +1,6 @@
 import type { LetterState, RankJob, Source, TaskSummary } from '../../src/contracts.js'
 
-export const ROOT = '/wechat-year-end-letter'
+export const ROOT = import.meta.env.BASE_URL.replace(/\/$/, '')
 
 export interface Dates {
   start: string
@@ -12,6 +12,7 @@ export type TaskAction = 'write' | 'cancel' | 'open' | 'folder'
 export type Command =
   | { kind: 'start' | 'stop' }
   | { kind: 'sources'; input: Source }
+  | { kind: 'discover'; input: { location: string } }
   | { kind: 'verify'; input: { id: string } }
   | { kind: 'rank'; input: Dates }
   | { kind: 'export'; input: { rankId: string; groupIds: string[] } }
@@ -46,9 +47,9 @@ export function getState(signal: AbortSignal) {
 }
 
 export function postCommand(command: Command, signal: AbortSignal) {
-  const path = command.kind === 'task'
-    ? '/tasks/' + encodeURIComponent(command.id) + '/' + command.action
-    : '/' + command.kind
+  let path = '/' + command.kind
+  if (command.kind === 'task') path = '/tasks/' + encodeURIComponent(command.id) + '/' + command.action
+  if (command.kind === 'discover') path = '/sources/discover'
   return request(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Year-End-Letter': '1' },

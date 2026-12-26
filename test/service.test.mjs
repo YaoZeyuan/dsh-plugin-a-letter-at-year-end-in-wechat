@@ -13,6 +13,65 @@ test('Beijing end date includes the whole day and rejects invalid calendar dates
   assert.throws(() => dateBounds('2025-03-01', '2025-02-28'), { status: 422 })
 })
 
+test('account choices show known profiles before verification and keep them across restarts', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'year-end-letter-profiles-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const sources = ['first', 'second', 'unreadable'].map((account, index) => ({
+    id: '20000000-0000-0000-0000-00000000000' + index,
+    account, label: account, databasePath: join(dataDir, account),
+  }))
+  const avatarUrl = 'https://wx.qlogo.cn/fixture-avatar'
+  const backend = {
+    async readProfile(source) {
+      if (source.account === 'unreadable') throw new Error('未准备联系人资料')
+      return source.account === 'first' ? { label: '合成昵称', avatarUrl }
+        : { label: '另一位', avatarUrl: 'https://example.com/not-a-wechat-avatar' }
+    },
+    async verifySource() { return { label: '更新后的昵称', avatarUrl } },
+  }
+  const options = { dataDir, generate: async () => '', discover: async () => sources }
+  const service = new LetterService({ ...options, backend })
+  const started = await service.change('start')
+  assert.equal(started.profileLoading, true)
+  assert.equal(started.verified, undefined)
+  for (let attempt = 0; attempt < 100 && service.state().profileLoading; attempt++) await delay(10)
+  const listed = service.state()
+  assert.equal(listed.profileLoading, false)
+  assert.deepEqual(listed.sources.map(({ label, avatarUrl }) => [label, avatarUrl]), [
+    ['合成昵称', avatarUrl], ['另一位', undefined], ['unreadable', undefined],
+  ])
+  assert.equal(listed.verified, undefined)
+  await service.change('verify', { id: sources[0].id })
+  assert.equal(service.state().sources[0].label, '更新后的昵称')
+  await service.change('stop')
+
+  const restarted = new LetterService({ ...options, backend: {} })
+  assert.deepEqual((await restarted.change('start')).sources.map(source => [source.label, source.avatarUrl]), [
+    ['更新后的昵称', avatarUrl], ['另一位', undefined], ['unreadable', undefined],
+  ])
+  await restarted.change('stop')
+})
+
+test('a selected data location stays available after restarting without replacing saved sources', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'year-end-letter-source-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const dataDir = join(root, 'plugin')
+  const location = join(root, 'WeChat Files')
+  const messageDir = join(location, 'wxid_selected', 'db_storage', 'message')
+  await mkdir(messageDir, { recursive: true })
+  await writeFile(join(messageDir, 'message_0.db'), '')
+  const service = new LetterService({ dataDir, generate: async () => '', discover: async () => [] })
+
+  await service.change('start')
+  const first = await service.change('sources', { account: 'first', databasePath: root })
+  const second = await service.change('sources', { account: 'second', databasePath: root })
+  const selected = await service.change('discover', { location })
+  assert.equal(selected.sources.find(source => source.id === selected.selectedId)?.account, 'wxid_selected')
+  await service.change('stop')
+  const restarted = await service.change('start')
+  assert.deepEqual(restarted.sources.map(source => source.id), [first.selectedId, second.selectedId, selected.selectedId])
+})
+
 test('the task keeps its TXT on retry and stays scoped to the verified account after restarting', async t => {
   const dataDir = await mkdtemp(join(tmpdir(), 'year-end-letter-service-'))
   t.after(() => rm(dataDir, { recursive: true, force: true }))

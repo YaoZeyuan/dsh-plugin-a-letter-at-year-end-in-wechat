@@ -10,13 +10,14 @@ export type AnnualRankPlan = {
   shards: string[]
 }
 type Range = { startSeconds: number; endSeconds: number; memberId: string }
-export type AnnualRankInput = Source & ({ mode: 'verify' | 'plan' } | {
+export type AnnualRankInput = Source & ({ mode: 'verify' | 'profile' | 'plan' } | {
   mode: 'rank'; shards: string[]; sessionIds: string[]; range: Range
 })
 export type VerifiedSource = ReturnType<SqlcipherReader['verifyGroupSource']>
 export type AnnualRankMessage = { type: 'plan'; plan: AnnualRankPlan }
   | { type: 'shard'; shard: string; counts: Map<string, number> }
   | { type: 'verified'; source: VerifiedSource }
+  | { type: 'profile'; source: ReturnType<SqlcipherReader['ownerProfile']> }
   | { type: 'error'; message: string; status: number }
 
 function planAnnual(reader: SqlcipherReader): AnnualRankPlan {
@@ -44,6 +45,7 @@ async function run(input: AnnualRankInput) {
   try {
     const reader = new SqlcipherReader(input.account, input.databasePath, input.manifestPath)
     if (input.mode === 'verify') await send({ type: 'verified', source: reader.verifyGroupSource() })
+    if (input.mode === 'profile') await send({ type: 'profile', source: reader.ownerProfile() })
     if (input.mode === 'plan') await send({ type: 'plan', plan: planAnnual(reader) })
     if (input.mode === 'rank') for (const shard of input.shards) {
       if (!process.connected) break
@@ -63,7 +65,7 @@ async function run(input: AnnualRankInput) {
 
 if (process.argv[2] === '--annual-rank' && process.connected && process.send) {
   process.once('message', input => {
-    if (!record(input) || (input.mode !== 'verify' && input.mode !== 'plan' && input.mode !== 'rank')) {
+    if (!record(input) || (input.mode !== 'verify' && input.mode !== 'profile' && input.mode !== 'plan' && input.mode !== 'rank')) {
       process.exitCode = 1
       if (process.connected) process.disconnect()
       return

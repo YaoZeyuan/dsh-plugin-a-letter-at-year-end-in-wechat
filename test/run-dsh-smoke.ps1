@@ -5,6 +5,7 @@ param(
     [string] $Tarball,
     [string] $PlaywrightEntry,
     [string] $ChromiumExecutable,
+    [switch] $ManualSource,
     [switch] $Open
 )
 
@@ -133,7 +134,7 @@ try {
                 $env:YEAR_END_LETTER_SMOKE_COOKIE = Get-DshOwnerCookie
             }
             if ($env:YEAR_END_LETTER_SMOKE_COOKIE) {
-                $reply = Invoke-RestMethod -Uri ($baseUrl + '/wechat-year-end-letter/api/state') -TimeoutSec 1 -Headers @{
+                $reply = Invoke-RestMethod -Uri ($baseUrl + '/dsh/wechat-year-end-letter/api/state') -TimeoutSec 1 -Headers @{
                     Cookie = $env:YEAR_END_LETTER_SMOKE_COOKIE
                 }
                 if ($reply.running -eq $false) { $isReady = $true; break }
@@ -150,6 +151,7 @@ try {
     $env:ELECTRON_RUN_AS_NODE = $prior['ELECTRON_RUN_AS_NODE']
     $runner = if ($PlaywrightEntry) { 'browser-smoke.mjs' } else { 'dsh-smoke.mjs' }
     $runArgs = @((Join-Path $PSScriptRoot $runner), $baseUrl)
+    if ($ManualSource -and $PlaywrightEntry) { $runArgs += '--manual-source' }
     if ($Open) { $runArgs += '--open' }
     & node @runArgs
     if ($LASTEXITCODE -ne 0) { throw '岁末来信端到端验证失败。' }

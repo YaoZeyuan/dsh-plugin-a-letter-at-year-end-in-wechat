@@ -36,7 +36,7 @@
   if (!loader) return
 
   loader.load({
-    id: 'dsh-plugin-a-letter-at-year-end-in-wechat',
+    id: 'dsh-plugin-a-letter-at-year-end',
     factory(require) {
       const { createElement: h, useState, useRef, useEffect } = require('react')
       const label = '岁末来信'

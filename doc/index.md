@@ -15,9 +15,9 @@ hero:
 
 ```text
 请在当前 DSH profile 安装并启用「岁末来信」，帮我开始准备 2026 年度来信。安装只使用 plugin_manager，直接执行以下请求。
-{"action":"install_bundle","target":"dsh-plugin-a-letter-at-year-end-in-wechat@latest","enabled":true,"registry":"https://registry.npmjs.org"}
+{"action":"install_bundle","target":"dsh-plugin-a-letter-at-year-end@latest","enabled":true,"registry":"https://registry.npmjs.org"}
 
-仅当返回 already-installed 时，调用一次 set_bundle，target 为 dsh-plugin-a-letter-at-year-end-in-wechat，enabled 为 true，保留已安装版本。需要审批时等我确认。其他错误只报告原始错误和下一步，然后结束。若没有 plugin_manager，告诉我在「插件 → 添加插件」中输入 dsh-plugin-a-letter-at-year-end-in-wechat@latest，然后结束。
+仅当返回 already-installed 时，调用一次 set_bundle，target 为 dsh-plugin-a-letter-at-year-end，enabled 为 true，保留已安装版本。需要审批时等我确认。其他错误只报告原始错误和下一步，然后结束。若没有 plugin_manager，告诉我在「插件 → 添加插件」中输入 dsh-plugin-a-letter-at-year-end@latest，然后结束。
 
 安装成功后，只报告返回值中提供的版本、启用状态和重启提示。接着告诉我如何开始 2026 年度来信。先登录电脑微信，点 DSH 左下角的「岁末来信」，点「开始写信」，确认账号及本次读取授权。在年份菜单中选择 2026 年，提醒我这里只会读取电脑微信能看到的聊天。点「统计本人发言」，确认对话和群聊，保留默认的「自由模式」，再点「开始材料收集」。由我在插件中确认授权、范围和写法。提醒我材料备好后，插件会打开新的 DSH 对话来写信。
 ```

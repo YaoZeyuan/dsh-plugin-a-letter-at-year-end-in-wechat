@@ -36,10 +36,6 @@ const chosenModes = reactive<Record<string, WritingMode | undefined>>({})
 const modes: WritingMode[] = ['free', 'quick']
 const previewDialog = ref<HTMLDialogElement>()
 const preview = ref<LetterVersion>()
-const previewGaps = computed(() => {
-  const letter = preview.value
-  if (letter?.mode === 'quick') return visible.value.find(task => task.id === letter.id)?.quick?.gaps
-})
 
 function gapSummary(gaps: ReadingGaps) {
   return `快速版有 ${count.format(gaps.fragments)} 个片段没能读到，共 ${count.format(gaps.characters)} 字`
@@ -116,9 +112,8 @@ function quickProgress(task: TaskSummary) {
   const progress = task.quick?.progress
   if (!progress?.total) return ''
   if (task.quick?.stage === 'reading') {
-    const incomplete = task.quick.gaps?.batches.length
-    if (incomplete) return `已完整读完 ${progress.checked} 批，另有 ${incomplete} 批有遗漏。`
-    return `已读完 ${progress.checked} / ${progress.total} 批材料。`
+    const processed = Math.min(progress.total, progress.checked + (task.quick.gaps?.batches.length ?? 0))
+    return `已处理 ${processed} / ${progress.total} 批材料。`
   }
   if (task.quick?.stage === 'researching') return `已回查 ${progress.checked} / ${progress.total} 项。`
   if (task.quick?.stage === 'merging') return `已整理 ${progress.checked} / ${progress.total} 组笔记。`
@@ -340,10 +335,10 @@ onMounted(() => {
           </template>
         </template>
 
-        <details v-if="task.quick?.gaps && (detail ? mode(task) === 'quick' || retryInDsh(task) : !history || task.quick.hasLetter)"
+        <details v-if="detail && !compact && !taskActive(task) && task.quick?.gaps && (mode(task) === 'quick' || retryInDsh(task))"
           class="reading-gaps">
-          <summary>{{ gapSummary(task.quick.gaps) }}</summary>
-          <p>{{ gapDetail(task.quick.gaps) }}</p>
+          <summary>查看材料读取详情</summary>
+          <p>{{ gapSummary(task.quick.gaps) }}。{{ gapDetail(task.quick.gaps) }}</p>
         </details>
 
         <div v-if="verified && task.hasMaterials" class="task-actions" :hidden="compact">
@@ -363,10 +358,6 @@ onMounted(() => {
               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
             保存这封信
           </a>
-          <details v-if="previewGaps" class="reading-gaps">
-            <summary>{{ gapSummary(previewGaps) }}</summary>
-            <p>{{ gapDetail(previewGaps) }}</p>
-          </details>
         </header>
         <iframe :src="letterUrl(preview)" title="岁末来信 HTML" sandbox="" referrerpolicy="no-referrer"></iframe>
       </template>
@@ -474,7 +465,7 @@ onMounted(() => {
 .reading-gaps { grid-column: 2; flex-basis: 100%; min-width: 0; color: var(--muted); font-size: 13px; line-height: 1.7; }
 .reading-gaps p { max-height: 15dvh; overflow: auto; margin: .35em 0 0; overflow-wrap: anywhere; }
 .detail .task > .reading-gaps { margin-top: 12px; }
-.delivered .reading-gaps, .letter-preview-header .reading-gaps { color: #fff0d1; text-shadow: 0 1px 6px #0c1527; }
+.delivered .reading-gaps { color: #fff0d1; text-shadow: 0 1px 6px #0c1527; }
 .letter-preview-header .text-link { color: #fff4dd; text-shadow: 0 2px 6px #1a1715; font-size: 15px; }
 .letter-preview iframe { width: 100%; height: 100%; border: 0; background: var(--panel); border-radius: 3px; }
 @media (prefers-reduced-motion: no-preference) {

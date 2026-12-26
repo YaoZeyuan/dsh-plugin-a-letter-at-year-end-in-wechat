@@ -64,7 +64,7 @@ const winter = [...year].map(digit => '〇一二三四五六七八九'[Number(di
       <p>我在这两句话之间来回翻了好几次。九个月过去，你已经能掐着一个人从车站走到家门口的时间，把一碗面煮到刚好。</p>
       <p>你说今年没学会什么新东西。关于这一点，我有个小小的异议。</p>
       <p>还有件事想问问你。那些一个人回家的晚上，你也给自己卧了个蛋吗？</p>
-      <footer>示例来信 · 故事为虚构 <span class="chop">冬安</span></footer>
+      <footer>示例来信 · 故事为虚构</footer>
     </dialog>
   </section>
 </template>
@@ -188,7 +188,6 @@ h1 .chop { position: absolute; top: 42%; left: 100%; font-size: .16em; transform
 .sample h2 { font-size: 26px; margin-top: 36px; }
 .sample .text-link, .sample footer { font: 14px var(--ui); }
 .sample footer { color: var(--muted); text-align: right; }
-.sample footer .chop { margin-left: 16px; }
 @media (min-aspect-ratio: 19/10) {
   .desk-letter { top: calc(83% + 1.65vw); left: 69%; transform: translate(-50%, -50%); height: 14%; }
   .invite { top: 42%; }

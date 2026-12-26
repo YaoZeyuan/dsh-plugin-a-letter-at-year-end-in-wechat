@@ -39,11 +39,12 @@ test('rejects a letter containing only a title', () => {
 
 const writtenAt = new Date('2026-12-25T16:01:00Z')
 
-test('signs in Beijing time next to the winter seal, independent of the selected year', () => {
+test('signs in Beijing time next to a season-neutral seal, independent of the selected year', () => {
   const html = renderLetter('给你的一封信。', { writtenAt, dateRange: '2024-01-01 至 2024-12-31' })
   assert.match(html, /<div class="author">我<\/div><time>二〇二六年十二月二十六日<\/time>/u)
   assert.match(html, /2024<\/text>/u)
-  assert.equal(html.match(/冬安/gu)?.length, 1)
+  assert.match(html, /class="letter-chop"[^>]*><span>见字如面<\/span>/u)
+  assert.doesNotMatch(html, /冬安/u)
   assert.equal(withQuickSignature(html, new Date()), html)
   const january = renderLetter('正文', { writtenAt: new Date('2026-12-31T16:00Z') })
   assert.match(january, /二〇二七年一月一日/u)
@@ -71,8 +72,26 @@ test('only upgrades the old quick template and never modifies an unrelated lette
   assert.match(upgraded, /<div class="author">我<\/div><time>二〇二六年十二月二十六日<\/time>/u)
   assert.equal(withQuickSignature(upgraded, new Date()), upgraded)
   const signed = old.replace('</p>', '</p><p>我</p><p>2025年1月1日</p>')
-  assert.equal(withQuickSignature(signed, writtenAt), signed)
+  const formatted = withQuickSignature(signed, writtenAt)
+  assert.match(formatted, /<div class="author">我<\/div><time>2025年1月1日<\/time>/u)
+  assert.equal(formatted.match(/2025年1月1日/gu)?.length, 1)
+  assert.doesNotMatch(formatted, /冬安/u)
   const other = old.replace('postmark', 'other')
   assert.equal(withQuickSignature(other, writtenAt), other)
   assert.equal(withQuickSignature('<html></html>', writtenAt), '<html></html>')
+})
+
+test('updates only the old quick seal without changing the existing signature, date or prose', () => {
+  const old = '<html><head><style></style></head><body><main><header><svg class="postmark"></svg></header>' +
+    '<div class="letter-body">\n<p>去年你说，冬安。</p>\n</div>\n<footer class="letter-signature">\n' +
+    '<div><div class="author">你的老朋友</div><time>2025年4月6日</time></div>\n' +
+    '<div class="seal" aria-hidden="true"><span>冬安</span></div>\n</footer>\n</main></body></html>'
+  const updated = withQuickSignature(old, writtenAt)
+  assert.match(updated, /<p>去年你说，冬安。<\/p>/u)
+  assert.match(updated, /<div class="author">你的老朋友<\/div><time>2025年4月6日<\/time>/u)
+  assert.match(updated, /<span>见字如面<\/span>/u)
+  assert.equal(updated.match(/冬安/gu)?.length, 1)
+  assert.equal(withQuickSignature(updated, new Date()), updated)
+  const custom = old.replace('<span>冬安', '<span>自定')
+  assert.equal(withQuickSignature(custom, writtenAt), custom)
 })

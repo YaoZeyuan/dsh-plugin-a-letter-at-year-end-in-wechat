@@ -424,6 +424,7 @@ try {
   await shelf.locator('[data-task-open]').click()
   const letterPreview = panel.getByRole('dialog', { name: '来信预览' })
   await letterPreview.waitFor()
+  assert.equal(await letterPreview.locator('.reading-gaps').count(), 0, '读信时不显示材料读取详情')
   const previewFrame = letterPreview.locator('iframe[title="岁末来信 HTML"]')
   assert.equal(await previewFrame.getAttribute('sandbox'), '')
   const reading = previewFrame.contentFrame()

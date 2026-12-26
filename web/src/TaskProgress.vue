@@ -45,9 +45,7 @@ const measure = computed(() => {
   return {
     processed, total,
     percent: percentage.format(processed / total),
-    label: incomplete
-      ? `已处理 ${label}，其中 ${count.format(checked)} 批完整读完，${count.format(incomplete)} 批有遗漏`
-      : label,
+    label,
   }
 })
 

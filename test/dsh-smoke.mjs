@@ -123,8 +123,8 @@ assert.match(quickHtml, /TsangerJinKai02/u, '应沿用字体配置')
 assert.doesNotMatch(quickHtml, /<script\b/iu)
 const signature = quickHtml.match(/<footer\b[^>]*>([\s\S]*?)<\/footer>/iu)?.[1]?.replace(/<[^>]+>/gu, ' ').trim()
 assert.ok(signature, '快速来信应显示落款')
-assert.match(signature, /^我\s+[〇零一二三四五六七八九]{4}年[一二三四五六七八九十]{1,3}月[一二三四五六七八九十]{1,3}日\s+冬安$/u,
-  '合成信正文没有署名时应补上「我」和中文年月日，并保留冬安印章')
+assert.match(signature, /^我\s+[〇零一二三四五六七八九]{4}年[一二三四五六七八九十]{1,3}月[一二三四五六七八九十]{1,3}日\s+见字如面$/u,
+  '合成信正文没有署名时应补上「我」和中文年月日，并附「见字如面」方印')
 const handoffPath = '/api/tasks/' + id + '/handoff'
 const handedOff = taskLookup(await request(handoffPath, {}))
 assert.equal(handedOff.status, 'submitted')

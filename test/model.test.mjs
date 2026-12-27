@@ -159,18 +159,21 @@ test('the review workflow uses the approved prompts, finds topic context once an
     专题名称: domainTopic.name, 已有观察: domainTopic.observation,
     追问原因: domainTopic.reason, 待解问题: domainTopic.questions.map((value, i) => (i + 1) + '. ' + value).join('\n'),
   }))
+  const invitation = (await readFile(new URL('../src/letter-prompt.md', import.meta.url), 'utf8'))
+    .trim().replace(/\r\n/gu, '\n').replace('{{year}}', '2026')
+  assert.equal(review.invitation.replace('{{year}}', '2026'), invitation)
   for (const step of [6, 7, 8, 9, 10]) {
-    assert.equal(byStep.get(step).opts.system, approvedPrompt(review, step, { year: '2026' }))
+    assert.equal(byStep.get(step).opts.system, approvedPrompt(review, step, { 邀请: invitation }))
   }
+  assert.ok(byStep.get(7).opts.system.includes('最后再回顾下他向你发出的请求：\n\n' + invitation + '\n\n他愿意读一封'))
+  assert.ok(byStep.get(10).opts.system.includes('最后再回顾下他向你发出的请求：\n\n' + invitation + '\n\n给他一封'))
+
   for (const step of [7, 8, 10]) assert.match(byStep.get(step).opts.system, /2000–4000 字/u)
   assert.deepEqual(byStep.get(3).input.阅读备忘录.map(note => note.备忘录), ['对话笔记。', '群聊笔记。'])
   assert.match(byStep.get(4).input.原文.join('\n'), /窗台种了一盆茉莉花/u)
   assert.match(byStep.get(4).input.原文.join('\n'), /我来教你/u)
   const material = byStep.get(7).input
   assert.match(JSON.stringify(material.阅读材料), /对话笔记.*群聊笔记.*专题笔记/u)
-  const invitation = (await readFile(new URL('../src/letter-prompt.md', import.meta.url), 'utf8'))
-    .trim().replace(/\r\n/gu, '\n').replace('{{year}}', '2026')
-  assert.equal(review.invitation.replace('{{year}}', '2026'), invitation)
   assert.equal(byStep.get(6).input.邀请, invitation)
   assert.equal(material.邀请, invitation)
   assert.doesNotMatch(JSON.stringify(material), /从一件小事写起/u)
@@ -191,14 +194,18 @@ test('the review workflow uses the approved prompts, finds topic context once an
 })
 
 test('a missing topic falls through to annual selection, keeping every Markdown note under budget', async t => {
-  const { directory } = await makeExport(t, indexedChat('2026-01-08', recipient, '散步。'))
+  const { directory } = await makeExport(t, indexedChat('2025-01-08', recipient, '散步。'))
   const { ctx, calls } = scripted(256000, ({ step }) => (
     step === 3 ? { text: JSON.stringify({ topics: [domainTopic] }) } : undefined
   ))
-  const result = await generateLetter(ctx, { directory, recipient, dateRange })
+  const result = await generateLetter(ctx, { directory, recipient, dateRange: '2024-12-27 至 2025-12-26' })
   assert.equal(result, finalLetter)
   assert.deepEqual(calls.map(c => c.step).sort((a,b) => a-b), [1, 3, 6, 7, 8, 9, 10])
-  assert.match(JSON.stringify(calls.find(c => c.step === 7).input.阅读材料), /对话笔记/u)
+  const draftRequest = calls.find(c => c.step === 7)
+  assert.match(JSON.stringify(draftRequest.input.阅读材料), /对话笔记/u)
+  for (const step of [7, 10]) {
+    assert.match(calls.find(c => c.step === step).opts.system, /2025年快要结束了，请给我写一封信吧。/u)
+  }
 })
 
 test('the workflow preserves the approved request for structured output and repairs invalid theme output once', async t => {

@@ -174,8 +174,8 @@ export async function generateLetter(ctx: DshModelContext, {
     }
   }
   if (!fromArchive && !batches.length) throw new Error('本任务没有可以写信的聊天材料。')
-  const baseFields = { 本人昵称: owner, 时间范围: dateRange }
   const invitation = await letterOpening(dateRange, signal)
+  const baseFields = { 本人昵称: owner, 时间范围: dateRange, 邀请: invitation }
   function makePrompt(step: Step, material: Record<string, unknown>, fields: Fields = {}) {
     return promptFor(templates, step, { ...baseFields, ...fields }, { ...requestContext(), ...material })
   }

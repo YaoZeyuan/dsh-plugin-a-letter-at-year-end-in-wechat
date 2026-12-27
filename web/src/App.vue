@@ -597,11 +597,11 @@ async function onTaskAction(id: string, action: TaskAction) {
           <p>
             未能为
             <strong>{{ prepareAccount?.label }}</strong>
-            自动取得可用的读取密钥。请确认电脑微信已登录并保持运行，取消后重新点一次；也可以选择这个账号已有的授权配置文件（JSON）。
+            自动取得密钥。请确认电脑微信已登录了这个账号并保持运行，取消后重新点一次。
           </p>
           <p v-if="state?.prepareNotice">{{ state.prepareNotice }}</p>
           <p>
-            手动选择的读取配置只在本次服务的内存中使用。没有合适的文件，可以先取消，已写好的信依然可以打开。
+            虽然不能读取记录，但已写好的信依然可以打开。
           </p>
         </template>
         <template v-else>

@@ -30,6 +30,7 @@ export interface ChatRange {
   firstLine: number
   lastLine: number
   previousDate?: string
+  firstDate?: string
   lastDate?: string
 }
 
@@ -174,8 +175,9 @@ function describe({ file, offset, firstLine, lastLine, previousDate }: ChatRange
   return { source: file.source, file: file.name, byteOffset: offset, firstLine, lastLine, previousDate, text }
 }
 
-// Keep offsets, not transcript bodies, in the plan. A boundary in a very long
-// message retains its original line number and a distinct UTF-8 byte offset.
+// Keep offsets, not transcript bodies, in the plan. Date headings stay in the
+// text so a range can span months. A split in a very long message retains the
+// original line number and a distinct UTF-8 byte offset.
 export function lineTag(text: string, source: number, line: number) {
   return /^[^>\r\n]+ \d\d:\d\d:\d\d:\r?(?:\n)?$/u.test(text) ? '〔' + source + ':' + line + '〕' : ''
 }
@@ -209,7 +211,7 @@ export async function planBatches(files: ChatFile[], room: number, signal: Abort
       bodySize = 0
     }
     function beginRange(): ChatRange {
-      const item = { file, offset, firstLine: line, lastLine: line, previousDate: date, lastDate: date, size: 0 }
+      const item = { file, offset, firstLine: line, lastLine: line, previousDate: date, firstDate: date, lastDate: date, size: 0 }
       headerSize = entrySize(describe(item, ''))
       if (headerSize >= room) throw new Error('当前模型的输入空间放不下会话信息，请选择 DSH 对话。')
       return item
@@ -218,7 +220,6 @@ export async function planBatches(files: ChatFile[], room: number, signal: Abort
       signal.throwIfAborted()
       const heading = atStart && ends && text.length <= 20
         ? /^--- (\d{4}-\d{2}-\d{2}) ---\r?\n?$/u.exec(text)?.[1] : undefined
-      if (heading && date && heading.slice(0, 7) !== date.slice(0, 7)) flush()
       if (heading) date = heading
       else nonempty ||= text.trim().length > 0
       const label = withLabels && atStart && ends ? lineTag(text, file.source, line) : ''
@@ -243,6 +244,7 @@ export async function planBatches(files: ChatFile[], room: number, signal: Abort
         const size = Buffer.byteLength(text)
         range.size += size
         range.lastLine = line
+        range.firstDate ??= date
         range.lastDate = date
         bodySize += cost
         offset += size

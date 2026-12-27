@@ -240,6 +240,29 @@ test('only an eligible DSH output maximum enables quick mode', async () => {
   assert.equal((await quickCapability(ctx)).available, true)
 })
 
+test('reading fits multiple months from one conversation in one call without mixing conversations', async t => {
+  const group = indexedChat('2026-01-02', recipient, '年初定下了读书目标。')
+    + '--- 2026-03-15 ---\n群友 12:35:00:\n三月读完了第一本。\n'
+    + '--- 2026-12-27 ---\n合成账号 12:36:00:\n冬天读完了最后一本。\n'
+  const direct = indexedChat('2026-12-27', recipient, '这是一段单独的对话。')
+  const { directory } = await makeExport(t, { [groupFile]: group, [directFile]: direct })
+  const { ctx, calls } = scripted()
+
+  // Older exports can have dated messages without a global date header.
+  await generateLetter(ctx, { directory, recipient })
+
+  const reads = reading(calls)
+  assert.equal(reads.length, 2)
+  const groupRead = reads.find(call => call.step === 2)
+  const directRead = reads.find(call => call.step === 1)
+  assert.equal(groupRead.input.时间范围, '2026-01-02 至 2026-12-27')
+  assert.equal(calls.find(call => call.step === 7).input.资料日期, '2026-01-02 至 2026-12-27')
+  assert.match(groupRead.opts.system, /2026-01-02 至 2026-12-27/u)
+  assert.deepEqual(groupRead.input.聊天材料.map(part => part.text), [group])
+  assert.deepEqual(directRead.input.聊天材料.map(part => part.text), [direct])
+  assert.ok(reads.every(call => call.size <= inputBudget(256000)))
+})
+
 test('serialized prompt and escaped bytes fit the model budget and preserve the full UTF-8 transcript', async t => {
   assert.equal(inputBudget(256000, 1048576), 76800)
   assert.equal(inputBudget(8192), 2457)
@@ -253,7 +276,8 @@ test('serialized prompt and escaped bytes fit the model budget and preserve the 
   assert.ok(calls.every(c => c.opts.reasoningEffort === 'high'))
   const parts = reading(calls).flatMap(x => x.input.聊天材料).sort((a, b) => a.byteOffset - b.byteOffset)
   assert.equal(parts.map(x => x.text).join(''), input)
-  assert.equal(parts.at(-1).previousDate, '2026-03-01')
+  assert.equal(reading(calls).find(c => c.input.聊天材料.some(p => p.text.includes('隔月消息。'))).input.时间范围,
+    '2026-02-10 至 2026-03-01')
 })
 
 test('32 workers refill free slots and keep notes in source order', { timeout: 12000 }, async t => {

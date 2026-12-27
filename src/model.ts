@@ -174,7 +174,7 @@ export async function generateLetter(ctx: DshModelContext, {
     if (!dateRange) {
       let start: string | undefined, end: string | undefined
       for (const { ranges } of batches) for (const range of ranges) {
-        if (range.previousDate && (!start || range.previousDate < start)) start = range.previousDate
+        if (range.firstDate && (!start || range.firstDate < start)) start = range.firstDate
         if (range.lastDate && (!end || range.lastDate > end)) end = range.lastDate
       }
       dateRange = dateSpan(start, end) ?? '导出材料所覆盖的日期'

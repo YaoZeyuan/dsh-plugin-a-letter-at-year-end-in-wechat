@@ -62,7 +62,7 @@ export function refreshLocalKeys(input: LocalKeyRefreshInput, options: LocalKeyR
       note = result.note
       stats = { processes: result.processes, readable_processes: result.readable_processes, cipher_objects: result.cipher_objects }
       if (found.size === previous && !note) {
-        note = '未取得新的可用密钥，请确认目标账号已登录；当前微信版本也可能超出扫描器支持范围'
+        note = '未取得可用密钥，请确认目标账号已登录；也可能是当前微信版本超出支持范围(4.0.0~4.2.1.11)'
       }
     } catch (error) {
       if (!(error instanceof ReaderError)) throw error

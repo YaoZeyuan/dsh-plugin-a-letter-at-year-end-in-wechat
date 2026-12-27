@@ -163,6 +163,11 @@ test('the review workflow uses the approved prompts, finds topic context once an
   const material = byStep.get(7).input
   assert.match(JSON.stringify(material.阅读材料), /对话笔记.*群聊笔记.*专题笔记/u)
   assert.match(JSON.stringify(material.选材笔记), /从一件小事写起/u)
+  const invitation = byStep.get(7).opts.system.split('\n\n', 1)[0]
+  assert.equal(byStep.get(8).input.邀请, invitation)
+  assert.equal(byStep.get(10).input.邀请, invitation)
+  assert.equal(byStep.get(9).input.选材笔记, material.选材笔记)
+  assert.deepEqual(byStep.get(9).input.阅读材料, material.阅读材料)
   assert.equal(byStep.get(8).input.初稿, draft)
   assert.equal(byStep.get(9).input.初稿, draft)
   assert.equal(byStep.get(10).input.初稿, draft)

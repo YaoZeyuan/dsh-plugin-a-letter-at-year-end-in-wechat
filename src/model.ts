@@ -467,15 +467,17 @@ export async function generateLetter(ctx: DshModelContext, {
     onProgress({ stage: 'writing', checked: 0, total: 1 })
     const draft = await complete(7, 'letter', writePrompt(notes, selection), letter)
     onProgress({ stage: 'writing', checked: 1, total: 1 })
-    const friendPrompt = (materials: string[]) => makePrompt(9, { 初稿: draft, 手边的笔记: materials })
-    const friendNotes = selection ? [selection] : []
-    if (inputSize(friendPrompt(friendNotes)) > limit) friendNotes.length = 0
+    const friendPrompt = (selected: string, materials: string[]) => makePrompt(9, {
+      初稿: draft, 选材笔记: selected, 阅读材料: materials,
+    })
+    const friendSelection = inputSize(friendPrompt(selection, [])) <= limit ? selection : ''
+    const friendNotes: string[] = []
     for (const note of notes) {
-      if (inputSize(friendPrompt([...friendNotes, note])) <= limit) friendNotes.push(note)
+      if (inputSize(friendPrompt(friendSelection, [...friendNotes, note])) <= limit) friendNotes.push(note)
     }
     const [editor, friend] = await pass('reviewing', 2, i => i === 0
       ? complete(8, 'editor', makePrompt(8, { 邀请: invitation, 初稿: draft }), markdown)
-      : complete(9, 'friend', friendPrompt(friendNotes), markdown), undefined, 0, 3)
+      : complete(9, 'friend', friendPrompt(friendSelection, friendNotes), markdown), undefined, 0, 3)
     onProgress({ stage: 'reviewing', checked: 2, total: 3, active: 1 })
     const final = await complete(10, 'final', makePrompt(10, {
       邀请: invitation, 称呼: owner, 初稿: draft, 编辑意见: editor, 读者提醒: friend,

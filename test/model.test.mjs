@@ -162,11 +162,16 @@ test('the review workflow uses the approved prompts, finds topic context once an
   assert.match(byStep.get(4).input.原文.join('\n'), /我来教你/u)
   const material = byStep.get(7).input
   assert.match(JSON.stringify(material.阅读材料), /对话笔记.*群聊笔记.*专题笔记/u)
-  assert.match(JSON.stringify(material.选材笔记), /从一件小事写起/u)
-  const invitation = byStep.get(7).opts.system.split('\n\n', 1)[0]
+  const invitation = (await readFile(new URL('../src/letter-prompt.md', import.meta.url), 'utf8'))
+    .trim().replace(/\r\n/gu, '\n').replace('{{year}}', '2026')
+  assert.equal(review.invitation.replace('{{year}}', '2026'), invitation)
+  assert.equal(byStep.get(6).input.邀请, invitation)
+  assert.equal(material.邀请, invitation)
+  assert.doesNotMatch(JSON.stringify(material), /从一件小事写起/u)
   assert.equal(byStep.get(8).input.邀请, invitation)
+  assert.equal(byStep.get(9).input.邀请, invitation)
   assert.equal(byStep.get(10).input.邀请, invitation)
-  assert.equal(byStep.get(9).input.选材笔记, material.选材笔记)
+  assert.deepEqual(byStep.get(10).input.阅读材料, material.阅读材料)
   assert.deepEqual(byStep.get(9).input.阅读材料, material.阅读材料)
   assert.equal(byStep.get(8).input.初稿, draft)
   assert.equal(byStep.get(9).input.初稿, draft)
@@ -426,4 +431,104 @@ test('refused reading batches split on Unicode boundaries, reuse the prompt and 
   assert.match(JSON.stringify(writer.阅读材料), /位置0.*位置5500.*位置7000/u)
   assert.doesNotMatch(JSON.stringify(writer), /残缺回复|🌟/u)
   assert.equal(progress.filter(p => p.stage === 'reading').at(-1).gaps.characters, 500)
+})
+
+test('a selected quote retrieves the full exchange for draft, friend and revision, including continuation from the checkpoint', async t => {
+  const { directory } = await makeExport(t, {
+    [groupFile]: indexedChat('2026-01-02', recipient, '春天我们去种树。')
+      + '--- 中间有未导出的消息 · 以下为本人发言窗口 ---\n'
+      + '--- 2026-01-02 ---\n同学 12:39:51:\n不能把我当做上一条的答复。\n',
+    [directFile]: indexedChat('2026-08-05', '同行者', '门口的小树还好吗？')
+      + recipient + ' 12:35:30:\n竟然结了两个果！\n'
+      + '同行者 12:36:00:\n等我回来看看。\n'
+      + '--- 2027-02-01 ---\n同行者 10:35:00:\n竟然结了两个果，明年的话。\n',
+  })
+  const simulate = ({ step }) => {
+    if (step === 1) return { text: '他说“竟然结了两个果”。' }
+    if (step === 2) return { text: '春天有个约定。' }
+    if (step === 6) return { text: '“春天我们去种树”值得重提。建议用这句写一封信。' }
+  }
+  const { ctx, calls } = scripted(256000, simulate)
+  let checkpoint
+  const args = { directory, recipient, dateRange, onMaterials: value => { checkpoint = value } }
+  await generateLetter(ctx, args)
+  assert.equal(Object.keys(checkpoint.evidence).length, 2)
+  for (const call of calls.filter(c => [7, 9, 10].includes(c.step))) {
+    const text = call.input.聊天原文.join('\n')
+    assert.match(text, /春天我们去种树/u)
+    assert.match(text, /门口的小树还好吗？[\s\S]*合成账号（本人）\n竟然结了两个果！[\s\S]*等我回来看看/u)
+    assert.doesNotMatch(JSON.stringify(call.input), /建议用这句|明年的话|不能把我/u)
+  }
+  assert.equal(calls.find(c => c.step === 8).input.聊天原文, undefined)
+  const replay = scripted()
+  await generateLetter(replay.ctx, { ...args, savedMaterials: checkpoint })
+  assert.deepEqual(replay.calls.map(c => c.input), calls.filter(c => c.step >= 7).map(c => c.input))
+})
+
+test('annual selection cannot erase a conversation from the writing and revision passes', async t => {
+  const names = ['甲', '乙', '丙', '丁']
+  const { directory } = await makeExport(t, Object.fromEntries(names.map((name, i) => [
+    '0' + (i + 1) + '-对话-' + name + '.txt', indexedChat('2026-01-05', recipient, name + '还记得小树吗？'),
+  ])))
+  const { ctx, calls } = scripted(20000, ({ step, input }) => {
+    if (step === 1) return { text: '1月5日 “' + input.会话 + '还记得小树吗？”\n' + ('一段回忆。'.repeat(35) + '\n').repeat(10) }
+  })
+  await generateLetter(ctx, { directory, recipient, dateRange })
+  assert.ok(calls.some(call => call.step === 5))
+  const selection = calls.find(call => call.step === 6).input.阅读备忘录
+  assert.ok(selection.length < names.length)
+  for (const call of calls.filter(c => [7, 9, 10].includes(c.step))) {
+    assert.equal(call.input.阅读材料.length, names.length)
+    for (const name of names) {
+      assert.ok(call.input.聊天原文.some(item => item.includes(name + '还记得小树吗？')))
+    }
+  }
+  assert.ok(calls.every(call => call.size <= 6000))
+})
+
+test('long conversations get their own reader with raw samples before the writer chooses one thread', async t => {
+  const transcript = (name, other) => indexedChat('2026-01-08', recipient, name + '我们把那串风铃留下吧。')
+    + other + ' 12:35:00:\n好，等你回来。\n'
+    + Array.from({ length: 120 }, (_, i) => recipient + ' 12:50:00:\n' + name + '那棵树下的果子又熟了。'.repeat(8) + i + '\n').join('')
+    + '--- 2026-09-08 ---\n' + recipient + ' 09:00:00:\n' + name + '窗外终于有风了。\n'
+    + '> 他人：这不是我本人说过的话。\n'
+    + '--- 2027-01-08 ---\n' + recipient + ' 10:00:00:\n下一年不在取样范围。\n'
+  const { directory } = await makeExport(t, {
+    '01-对话-同名.txt': transcript('河边', '一月'),
+    '02-群聊-同名.txt': transcript('街角', '明月'),
+  })
+  const { ctx, calls } = scripted(24000, ({ step, input }) => {
+    if (step < 3) return { text: (step === 1 ? '河边' : '街角') + '几个月里的一段笔记。' }
+    if (step !== 6) return
+    if (input.分段笔记) return { text: input.类型 + '读者的回信。“窗外终于有风了”。' }
+    return { text: '我想和你聊聊当初为什么要说“我们把那串风铃留下吧”。' }
+  })
+  let savedMaterials
+  const args = { directory, recipient, dateRange, onMaterials: value => { savedMaterials = value } }
+  await generateLetter(ctx, args)
+  const review = await reviewData()
+  const readers = calls.filter(call => call.input.分段笔记)
+  assert.equal(readers.length, 2)
+  for (const { input, opts } of readers) {
+    assert.equal(opts.system, review.parts[5].conversation.prompt
+      .replace('{{本人昵称}}', recipient).replace('{{会话}}', '同名') + '\n\n' + review.common)
+    const group = input.类型 === '群聊'
+    assert.ok(input.分段笔记.length > 1)
+    assert.doesNotMatch(JSON.stringify(input), group ? /河边/u : /街角/u)
+    const samples = input.本人发言.join('\n')
+    assert.match(samples, /窗外终于有风了/u)
+    assert.doesNotMatch(samples, /下一年不在取样范围|这不是我本人|等你回来/u)
+  }
+  const joint = calls.find(c => c.step === 6 && c.input.阅读备忘录).input
+  assert.match(joint.阅读备忘录.join(''), /对话读者[\s\S]+群聊读者/u)
+  for (const { input } of calls.filter(c => [7, 9, 10].includes(c.step))) {
+    const notes = input.阅读材料.join('')
+    assert.match(notes, /提笔前的便条[\s\S]*当初为什么[\s\S]*对话读者[\s\S]*群聊读者/u)
+    assert.match(input.聊天原文.join(''), /好，等你回来/u)
+    assert.equal(input.邀请, joint.邀请)
+  }
+  assert.ok(calls.every(c => c.size <= 7200))
+  const replay = scripted(24000)
+  await generateLetter(replay.ctx, { ...args, savedMaterials })
+  assert.deepEqual(replay.calls.map(c => c.input), calls.filter(c => c.step >= 7).map(c => c.input))
 })

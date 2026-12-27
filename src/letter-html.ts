@@ -140,22 +140,36 @@ code { font-size: .88em; }
 
 const signatureStyle = `
 .letter-signature {
-  display: flex; justify-content: flex-end; align-items: center; gap: 1.05rem;
-  text-align: right; margin-top: 2.15rem; line-height: 1.45; break-inside: avoid;
+  display: block; position: relative; isolation: isolate; margin-top: 2.25rem;
+  padding: .08rem 0; text-align: right; break-inside: avoid;
 }
-.letter-signature .author { font-size: 1.22rem; }
-.letter-signature time { display: block; margin-top: .25rem; font-size: .8rem; letter-spacing: .07em; color: #80583a; }
+.letter-signature .author {
+  display: block; width: auto; height: auto; margin: 0; padding: 0 1.36rem 0 0;
+  font-size: 1.5rem; line-height: 1.4; color: #32261d; letter-spacing: 0;
+}
+.letter-signature time {
+  display: block; margin: .42rem 0 0; font-size: .83rem;
+  line-height: 1.5; letter-spacing: .07em; color: #704b32;
+}
+/* The impression crosses both lines. It occupies no space of its own. */
 .letter-signature .letter-chop {
-  order: -1; flex: none; display: grid; place-items: center;
-  width: 2.68em; height: 2.68em; transform: rotate(-5deg);
-  color: #fff0d6; background: #a43e2a; border: 1px solid #973c29;
-  border-radius: 7% 5% 8% 5%; box-shadow: inset 0 0 0 1px #fcdbab, inset 0 0 0 2px #a43e2a;
-  font-size: 1rem; line-height: 1.06; print-color-adjust: exact;
+  position: absolute; top: 50%; right: .08rem; z-index: 1;
+  display: grid; grid-template: repeat(2, 1fr) / repeat(2, 1fr);
+  place-items: center; place-content: normal; padding: .09rem; box-sizing: border-box;
+  width: 4.15rem; height: 4.15rem; transform: translateY(-50%) rotate(-6deg);
+  font-size: 1.8rem; line-height: 1; font-weight: 600; color: #fcf6e9;
+  background: #ba351c; border: .11rem solid #ba351c; border-radius: 7% 5% 8% 4%;
+  box-shadow: inset 0 0 0 .075rem #fcf6e9; opacity: .29; mix-blend-mode: multiply;
+  pointer-events: none; user-select: none; print-color-adjust: exact;
 }
-.letter-chop span { width: 2.1em; text-align: center; letter-spacing: .04em; word-break: break-all; }
+.letter-signature .letter-chop span {
+  display: block; width: auto; height: auto; line-height: 1; font-size: inherit;
+  letter-spacing: 0; text-align: center;
+}
 @media print { .letter-body > :last-child { break-after: avoid; } }
 `
-const letterChop = '<div class="letter-chop" aria-hidden="true"><span>见字如面</span></div>'
+const letterChop = '<div class="letter-chop" aria-hidden="true" data-impression>' +
+  [...'见字如面'].map(word => '<span>' + word + '</span>').join('') + '</div>'
 const beijingDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' })
 const digits = '〇一二三四五六七八九'
 
@@ -166,6 +180,14 @@ function signatureDate(date: Date) {
     return (n < 20 ? '' : digits[Math.floor(n / 10)]) + '十' + (n % 10 ? digits[n % 10] : '')
   }
   return year.replace(/\d/gu, n => digits[Number(n)]) + '年' + number(Number(month)) + '月' + number(Number(day)) + '日'
+}
+
+// Both arguments are already escaped text, including when upgrading a saved letter.
+function signature(author: string, date: string) {
+  return `<footer class="letter-signature">
+<div class="author">${author}</div><time>${date}</time>
+${letterChop}
+</footer>`
 }
 
 // Only recognize standalone lines at the end of a rendered paragraph. Never
@@ -184,10 +206,7 @@ function signedBody(body: string, writtenAt: Date) {
   return `<div class="letter-body">
 ${body}
 </div>
-<footer class="letter-signature">
-<div><div class="author">${escapeHtml(author || '我')}</div><time>${escapeHtml(date || signatureDate(writtenAt))}</time></div>
-${letterChop}
-</footer>`
+${signature(escapeHtml(author || '我'), escapeHtml(date || signatureDate(writtenAt)))}`
 }
 
 export function withQuickSignature(html: string, writtenAt: Date): string {
@@ -198,11 +217,16 @@ export function withQuickSignature(html: string, writtenAt: Date): string {
   const end = html.indexOf('</div>', start)
   if (end < 0) return html
   const tail = html.slice(end)
-  // These two footers were emitted by earlier quick templates. Keep the
-  // original author and date, even if the file was copied much later.
-  if (/^<\/div>\s*<footer class="letter-signature">\s*<div><div class="author">[^<>]{1,80}<\/div><time>[^<>]{1,32}<\/time><\/div>\s*<div class="seal" aria-hidden="true"><span>冬安<\/span><\/div>\s*<\/footer>\s*<\/main>\s*<\/body>\s*<\/html>\s*$/u.test(tail)) {
-    return html.slice(0, cssEnd) + signatureStyle + html.slice(cssEnd, end) +
-      tail.replace('<div class="seal" aria-hidden="true"><span>冬安</span></div>', letterChop)
+  // Restrict migration to known quick-template footers. Already updated or
+  // custom signatures do not match. Keep the original (escaped) author/date.
+  const aligned = tail
+    .replace('<footer class="letter-signature" data-long>', '<footer class="letter-signature">')
+    .replace('<span>见</span><span>字</span><span>如</span><span>面</span>', '<span>见字如面</span>')
+    .replace(/(<footer class="letter-signature">\s*)<div>(<div class="author">[^<>]{1,80}<\/div><time>[^<>]{1,32}<\/time>)<\/div>/u, '$1$2')
+  const previous = /^<\/div>\s*<footer class="letter-signature">\s*<div class="author">([^<>]{1,80})<\/div><time>([^<>]{1,32})<\/time>\s*(?:<div class="seal" aria-hidden="true"><span>冬安<\/span>|<div class="letter-chop" aria-hidden="true"><span>见字如面<\/span>)<\/div>\s*<\/footer>\s*<\/main>\s*<\/body>\s*<\/html>\s*$/u.exec(aligned)
+  if (previous) {
+    return html.slice(0, cssEnd) + signatureStyle + html.slice(cssEnd, end + '</div>'.length) + '\n' +
+      signature(previous[1], previous[2]) + tail.slice(tail.indexOf('</footer>') + '</footer>'.length)
   }
   if (!/^<\/div>\s*<footer class="seal" aria-hidden="true"><span>冬安<\/span><\/footer>\s*<\/main>\s*<\/body>\s*<\/html>\s*$/u.test(tail)) return html
   const body = html.slice(start + marker.length, end).trim()

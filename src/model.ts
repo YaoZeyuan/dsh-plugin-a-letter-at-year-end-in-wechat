@@ -3,8 +3,10 @@ import { open, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { LetterInput, LetterProgress, ReadingGaps } from './contracts.js'
+import { letterOpening } from './letter-prompt.js'
+import { fitReadingNotes, fittingItems, itemsCost, personalSamples, reread } from './workflow-writing.js'
 import { hasLetterBody } from './letter-quotes.js'
-import { indexMessages } from './workflow-index.js'
+import { type IndexedMessage, indexMessages } from './workflow-index.js'
 import {
   type ChatPart, type ChatRange, conversationDetails, listedExports, loadBatch, planBatches,
   prepareNotesDirectory, readNote, saveNote, splitReading,
@@ -68,7 +70,7 @@ function modelStage(step: Step): Stage {
 }
 
 function promptFor(approved: ApprovedPrompts, step: Step, fields: Fields, material: Record<string, unknown>): Prompt {
-  const template = approved.steps[step - 1]
+  const template = step === 6 && '分段笔记' in material ? approved.conversation : approved.steps[step - 1]
   const system = template.prompt.replace(/\{\{([^{}]+)\}\}/gu, (_, key: string) => {
     if (!Object.hasOwn(fields, key)) throw new Error('缺少写信提示词字段：' + key)
     return fields[key]
@@ -181,16 +183,17 @@ export async function generateLetter(ctx: DshModelContext, {
     }
   }
   if (!fromArchive && !batches.length) throw new Error('本任务没有可以写信的聊天材料。')
-  const baseFields = { 本人昵称: owner, 时间范围: dateRange, year: dateRange.match(/\b\d{4}\b/gu)?.at(-1) ?? '这一' }
-  const invitation = templates.steps[6].prompt.split('\n\n', 1)[0].replace('{{year}}', baseFields.year)
+  const baseFields = { 本人昵称: owner, 时间范围: dateRange }
+  const invitation = await letterOpening(dateRange, signal)
   function makePrompt(step: Step, material: Record<string, unknown>, fields: Fields = {}) {
     return promptFor(templates, step, { ...baseFields, ...fields }, { ...requestContext(), ...material })
   }
-  const writePrompt = (notes: string[], selection: string) => makePrompt(7, {
-    称呼: owner, 回望范围: dateRange, 选材笔记: selection, 阅读材料: notes,
-  })
-  const selectPrompt = (notes: string[]) => makePrompt(6, { 时段: dateRange, 阅读备忘录: notes })
-  if (inputSize(writePrompt([], '')) >= limit) {
+  const selectPrompt = (notes: string[]) => makePrompt(6, { 邀请: invitation, 时段: dateRange, 阅读备忘录: notes })
+  // Calls have no shared chat history. Send the full original invitation in
+  // each writing and review request, including retries from a saved checkpoint.
+  const writingBase = { 邀请: invitation, 称呼: owner }
+  const writingRoom = limit - inputSize(makePrompt(7, { ...writingBase, 阅读材料: [], 聊天原文: [] }))
+  if (writingRoom <= 0) {
     throw new QuickUnavailableError('当前模型的输入空间放不下写信提示词，请使用 DSH 对话。')
   }
 
@@ -392,12 +395,11 @@ export async function generateLetter(ctx: DshModelContext, {
 
   async function readTopics(memos: Memo[]) {
     const topics = await discover(memos)
-    if (!topics.length) return []
     const dates = dateRange!.match(/\b\d{4}-\d{2}-\d{2}\b/gu)
     const indexed = await indexMessages(included, owner, signal)
     const messages = dates?.length ? indexed.filter(message =>
       message.date >= dates[0] && message.date <= dates.at(-1)!) : indexed
-    return (await pass('researching', topics.length, async i => {
+    const reports = (await pass('researching', topics.length, async i => {
       const topic = topics[i]
       const fields = Object.fromEntries(Object.entries(templates.topicMap).map(([placeholder, key]) => {
         const value = topic[key]
@@ -418,11 +420,56 @@ export async function generateLetter(ctx: DshModelContext, {
         return ''
       }
     })).filter(Boolean)
+    return { reports, messages }
+  }
+
+  // Read across batches of the same conversation before comparing relationships.
+  // The source number, not a possibly shared display name, identifies a file.
+  async function readConversations(readings: Memo[][], messages: IndexedMessage[]) {
+    const groups = new Map<number, { info: typeof details[number]; notes: string[]; own: IndexedMessage[] }>()
+    for (const [i, items] of readings.entries()) {
+      if (!items.length) continue
+      const { ranges, info } = batches[i]
+      const source = ranges[0].file.source
+      let group = groups.get(source)
+      if (!group) groups.set(source, group = { info, notes: [], own: [] })
+      for (const m of items) group.notes.push('## ' + m.会话 + ' · ' + m.时间范围 + '\n\n' + m.备忘录)
+    }
+    for (const m of messages) if (m.own) groups.get(m.source)?.own.push(m)
+    const primary = [...groups.values()].flatMap(group => group.notes)
+    const tasks = [...groups].filter(([, group]) => group.notes.length > 1 && group.own.length)
+    if (!tasks.length) return { primary, reading: primary, count: 0 }
+    const views = new Map<number, string>()
+    await pass('merging', tasks.length, async index => {
+      const [source, { info, notes, own }] = tasks[index]
+      const batch = 'c' + source
+      const build = (memo: string[], samples: string[]) => makePrompt(6, {
+        会话: info.title, 类型: info.step === 2 ? '群聊' : '对话', 分段笔记: memo, 本人发言: samples,
+      }, { 会话: info.title })
+      const room = limit - inputSize(build([], []))
+      // A small window still needs both the human reader's observations and a
+      // chance to notice a voice or a moment no earlier memo happened to quote.
+      const share = Math.min(18_000, Math.max(Math.floor(room / 6), room - itemsCost(notes)))
+      const samples = personalSamples(own, share)
+      const memos = fitReadingNotes(notes, room - itemsCost(samples))
+      if (!memos.length) return
+      try {
+        const text = await complete(6, batch, build(memos, samples), markdown)
+        if (text.trim()) views.set(source, '## ' + info.title + ' · 会话回望\n\n' + text)
+      } catch (error) {
+        signal.throwIfAborted()
+        if (!(error instanceof RequestProblem) || !['timeout', 'refused', 'limit', 'context'].includes(error.kind)) throw error
+        // A side reader must not erase the first pass when it cannot respond.
+        await log({ stage: 'merging', step: 6, batch, action: 'keep_memos', cause: error.kind })
+      }
+    }, undefined, 0, tasks.length + 1)
+    const reading = [...groups].flatMap(([source, group]) => views.get(source) ?? group.notes)
+    return { primary, reading, count: tasks.length }
   }
 
   let round = 0
-  async function fitNotes(input: string[], selection: string) {
-    const size = (notes: string[]) => Math.max(inputSize(writePrompt(notes, selection)), inputSize(selectPrompt(notes)))
+  async function fitNotes(input: string[]) {
+    const size = (notes: string[]) => inputSize(selectPrompt(notes))
     if (size(input) <= limit) return input
     let notes = input
     const prompt = (candidates: Candidate[]) => makePrompt(5, {
@@ -463,56 +510,80 @@ export async function generateLetter(ctx: DshModelContext, {
     return notes
   }
 
-  async function writeAndReview(notes: string[], selection: string) {
-    onProgress({ stage: 'writing', checked: 0, total: 1 })
-    const draft = await complete(7, 'letter', writePrompt(notes, selection), letter)
-    onProgress({ stage: 'writing', checked: 1, total: 1 })
-    const friendPrompt = (selected: string, materials: string[]) => makePrompt(9, {
-      初稿: draft, 选材笔记: selected, 阅读材料: materials,
-    })
-    const friendSelection = inputSize(friendPrompt(selection, [])) <= limit ? selection : ''
-    const friendNotes: string[] = []
-    for (const note of notes) {
-      if (inputSize(friendPrompt(friendSelection, [...friendNotes, note])) <= limit) friendNotes.push(note)
+  // Every pass is a separate API call. Keep the actual conversation available
+  // to the writer all the way through revision, bounded by that call's space.
+  function withReading(step: 7 | 9 | 10, fields: Record<string, string>, notes: string[], excerpts: string[]) {
+    const build = (reading: string[], originals: string[]) =>
+      makePrompt(step, { ...fields, 阅读材料: reading, 聊天原文: originals })
+    const room = limit - inputSize(build([], []))
+    const originals = fittingItems(excerpts, room)
+    const remaining = room - itemsCost(originals)
+    const reading = fitReadingNotes(notes, remaining)
+    if (step === 7 && !originals.length && !reading.length) {
+      throw new QuickUnavailableError('当前模型的输入空间放不下写信材料，请使用 DSH 对话。')
     }
+    return build(reading, originals)
+  }
+
+  async function writeAndReview(notes: string[], excerpts: string[]) {
+    onProgress({ stage: 'writing', checked: 0, total: 1 })
+    const draft = await complete(7, 'letter', withReading(7, writingBase, notes, excerpts), letter)
+    onProgress({ stage: 'writing', checked: 1, total: 1 })
     const [editor, friend] = await pass('reviewing', 2, i => i === 0
       ? complete(8, 'editor', makePrompt(8, { 邀请: invitation, 初稿: draft }), markdown)
-      : complete(9, 'friend', friendPrompt(friendSelection, friendNotes), markdown), undefined, 0, 3)
+      : complete(9, 'friend', withReading(9, { 邀请: invitation, 初稿: draft }, notes, excerpts), markdown), undefined, 0, 3)
     onProgress({ stage: 'reviewing', checked: 2, total: 3, active: 1 })
-    const final = await complete(10, 'final', makePrompt(10, {
-      邀请: invitation, 称呼: owner, 初稿: draft, 编辑意见: editor, 读者提醒: friend,
-    }), letter)
+    const final = await complete(10, 'final', withReading(10, {
+      ...writingBase, 初稿: draft, 编辑意见: editor, 读者提醒: friend,
+    }, notes, excerpts), letter)
     onProgress({ stage: 'reviewing', checked: 3, total: 3, active: 0 })
     return final
   }
 
   try {
-    let notes: string[], selection = savedMaterials?.selection ?? ''
     if (savedMaterials) {
-      notes = savedMaterials.notes
-      await log({ stage: 'materials', action: 'resumed', count: notes.length })
-    } else {
-      await log({ stage: 'plan', batches: batches.length, maxTokens: model.maxTokens, budget: model.budget })
-      const memos = (await pass('reading', batches.length, readBatch)).flat()
-      if (gaps.fragments) await log({ stage: 'reading', outcome: 'incomplete', ...gaps })
-      if (!memos.length) throw new Error(gaps.timeoutFragments
-        ? '没有可用的摘记，阅读请求多次超时。可以继续写信，或交给 DSH 对话。'
-        : '没有可用的摘记。请检查材料范围或更换模型后继续。')
-      const topics = await readTopics(memos)
-      notes = [...memos.map(memo => '## ' + memo.会话 + ' · ' + memo.时间范围 + '\n\n' + memo.备忘录), ...topics]
+      const { notes, evidence } = savedMaterials
+      const excerpts = Object.values(evidence)
+      await log({ stage: 'materials', action: 'resumed', count: notes.length, passages: excerpts.length })
+      return await writeAndReview(notes, excerpts)
     }
-    notes = await fitNotes(notes, selection)
-    if (!selection) {
-      const [selected] = await pass('merging', 1, () => complete(6, 'select', selectPrompt(notes), markdown))
-      selection = selected
-      notes = await fitNotes(notes, selection)
+    await log({ stage: 'plan', batches: batches.length, maxTokens: model.maxTokens, budget: model.budget })
+    const readings = await pass('reading', batches.length, readBatch)
+    const memos = readings.flat()
+    if (gaps.fragments) await log({ stage: 'reading', outcome: 'incomplete', ...gaps })
+    if (!memos.length) throw new Error(gaps.timeoutFragments
+      ? '没有可用的摘记，阅读请求多次超时。可以继续写信，或交给 DSH 对话。'
+      : '没有可用的摘记。请检查材料范围或更换模型后继续。')
+
+    const { reports, messages } = await readTopics(memos)
+    const { primary, reading, count } = await readConversations(readings, messages)
+    const all = [...reading, ...reports]
+    const shortlist = await fitNotes(all)
+    const [selection] = await pass('merging', 1, () =>
+      complete(6, 'select', selectPrompt(shortlist), markdown), undefined, count, count + 1)
+
+    // With a wide archive, prefer a few complete letters from the readers to
+    // dozens of clipped summaries. Keep the author's thought through revision.
+    const folded = reading.length < primary.length
+    const views = folded ? ['## 提笔前的便条\n\n' + selection, ...reading] : primary
+    const excerptRoom = Math.min(Math.floor(writingRoom / 2), folded ? 24_000 : Infinity)
+    let excerpts = await reread(messages, reading, reports, selection, excerptRoom, signal)
+    const room = writingRoom - itemsCost(excerpts)
+    let notes = !folded && itemsCost(all) <= room ? all : []
+    if (!notes.length && (folded || views.length * 320 <= room)) notes = fitReadingNotes(views, room)
+    if (!notes.length) notes = fittingItems(shortlist, room)
+    if (!notes.length) {
+      notes = fittingItems(shortlist, writingRoom)
+      if (!notes.length) notes = fitReadingNotes(views, writingRoom)
+      if (!notes.length) throw new QuickUnavailableError('当前模型的输入空间放不下写信材料，请使用 DSH 对话。')
+      excerpts = fittingItems(excerpts, writingRoom - itemsCost(notes))
     }
-    if (onMaterials && (!savedMaterials?.selection || notes !== savedMaterials.notes)) {
-      await onMaterials({ id: randomUUID(), notes, selection, evidence: {} })
-      await log({ stage: 'materials', outcome: 'saved', notes: notes.length })
-    }
+    const evidence = Object.fromEntries(excerpts.map((text, i) => ['excerpt-' + (i + 1), text]))
+    if (onMaterials) await onMaterials({ id: randomUUID(), notes, selection, evidence })
+    await log({ stage: 'materials', outcome: onMaterials ? 'saved' : 'prepared', notes: notes.length,
+      primary: primary.length, passages: excerpts.length, passageSize: itemsCost(excerpts) })
     signal.throwIfAborted()
-    return await writeAndReview(notes, selection)
+    return await writeAndReview(notes, excerpts)
   } finally {
     await journal?.close()
   }

@@ -166,7 +166,7 @@ async function selectAnchors(load: (start: number) => Promise<SearchMessage[]>, 
   return [...anchors]
 }
 
-function messageCost(text: string) {
+export function messageCost(text: string) {
   // Each string in the JSON array uses four escaped quote characters and up to
   // one comma in the outer request. The caller reserves the field's other cost.
   return escapedLength(text) + 5
@@ -177,7 +177,8 @@ function formatMessage(message: IndexedMessage) {
     message.text, message.quote ? '> ' + message.quote.replace(/\n/gu, '\n> ') : ''].filter(Boolean).join('\n')
 }
 
-function passagesFor(messages: IndexedMessage[], anchors: number[], characterBudget: number, signal: AbortSignal) {
+export function passagesFor(messages: IndexedMessage[], anchors: number[], characterBudget: number,
+  signal: AbortSignal, maxBody = Infinity) {
   const seen = new Set<IndexedMessage>()
   const passages: { index: number; text: string }[] = []
   const windowBudget = Math.max(1200, Math.floor(characterBudget / 8))
@@ -199,6 +200,7 @@ function passagesFor(messages: IndexedMessage[], anchors: number[], characterBud
       const next = window[position]
       if (!next || next.date !== anchor.date || seen.has(next) ||
         !selected.has(position - Math.sign(offset))) continue
+      if (next.text.length + next.quote.length > maxBody) continue
       const formatted = formatMessage(next)
       const nextCost = escapedLength('\n\n' + formatted)
       if (cost + nextCost > Math.min(room, windowBudget)) continue

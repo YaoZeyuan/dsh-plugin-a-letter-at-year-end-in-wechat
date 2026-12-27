@@ -80,3 +80,12 @@ test('a cached result survives a legacy name or a different step number, includi
     assert.equal(await readFile(join(notesDirectory, after), 'utf8'), '春天。')
   }
 })
+
+test('a per-conversation reading has a distinct reusable name in the annual selection pass', () => {
+  const key = 'e'.repeat(64)
+  const name = noteName('c12', key, 'md', false, 6)
+  assert.equal(name, '06-会话回望-c12-' + key + '.md')
+  assert.equal(noteFiles([name]).get(key + '.md'), name)
+  assert.equal(noteFiles([name.replace('会话回望', '年度选材')]).size, 0)
+  assert.throws(() => noteName('c../', key, 'md', false, 6))
+})

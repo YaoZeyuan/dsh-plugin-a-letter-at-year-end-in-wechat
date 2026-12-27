@@ -71,20 +71,15 @@ const busy = computed(
   () => accountBusy.value || rankingActive(state.value?.rank),
 );
 const bootStatus = computed(() => {
-  if (operation.value === "start") return "正在等电脑微信回应…";
+  if (operation.value === "start") return "正在整理这台电脑上的微信资料…";
   if (state.value) return "";
   return statusError.value ? "未能读取服务状态" : "正在检查服务状态";
 });
 
-let firstVisit = !previewConstruction.value && route.name === "boot";
 watch(
   state,
   (snapshot) => {
     if (!snapshot) return;
-    if (firstVisit) {
-      firstVisit = false;
-      if (snapshot.running && !busy.value) void detect();
-    }
     const accounts = snapshot.sources;
     if (!accounts.some((account) => account.id === chosenAccount.value)) {
       chosenAccount.value = accounts.length === 1 ? accounts[0].id : "";
@@ -138,8 +133,7 @@ function openShelf(
   shelf.value?.showModal();
 }
 
-async function detect() {
-  chosenAccount.value = "";
+async function refreshAccounts() {
   await act({ kind: "detect" });
 }
 
@@ -453,13 +447,12 @@ async function onTaskAction(id: string, action: TaskAction) {
           <AccountChoices
             v-model="chosenAccount"
             :sources="state.sources"
-            :status="state.accountStatus"
             :disabled="busy"
             :pending="!!operation || state.validating"
             :picking="picking"
             :embedded="embedded"
             @prepare="beginPrepare"
-            @retry="detect"
+            @retry="refreshAccounts"
             @directory="selectDirectory"
           />
         </article>

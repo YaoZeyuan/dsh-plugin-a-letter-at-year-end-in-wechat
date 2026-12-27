@@ -2,11 +2,10 @@
 import PostalStamp from './PostalStamp.vue'
 import { letterDateRanges } from './format.js'
 import { computed, reactive, ref } from 'vue'
-import type { AccountSummary, LetterState } from '../../src/contracts.js'
+import type { AccountSummary } from '../../src/contracts.js'
 
 const props = defineProps<{
   sources: AccountSummary[]
-  status?: LetterState['accountStatus']
   disabled: boolean
   pending: boolean
   picking: boolean
@@ -17,7 +16,6 @@ const selected = defineModel<string>({ required: true })
 const failedAvatars = reactive(new Set<string>())
 const year = letterDateRanges().annual.start.slice(0, 4)
 const path = ref('')
-const missing = computed(() => props.status === 'missing' || (!props.status && !props.sources.length))
 const single = computed(() => props.sources.length === 1)
 const displayName = (account: AccountSummary) => account.label && account.label !== account.account
 </script>
@@ -30,7 +28,7 @@ const displayName = (account: AccountSummary) => account.label && account.label 
       <p>{{ single ? '从这一年的聊天里，拾起一些值得记住的瞬间。' : '请选择这次想回顾的微信账号。' }}</p>
       <form id="verify-form" @submit.prevent="emit('prepare')">
         <fieldset id="account" class="account-choices" :disabled="disabled">
-          <legend>当前微信账号</legend>
+          <legend>这台电脑上的微信账号</legend>
           <label v-for="source in sources" :key="source.id" class="account-choice" :class="{ single }">
             <input v-if="!single" v-model="selected" type="radio" name="account" :value="source.id" required>
             <span class="account-avatar" aria-hidden="true">
@@ -49,30 +47,23 @@ const displayName = (account: AccountSummary) => account.label && account.label 
       </form>
     </template>
     <div v-else class="guide">
-      <template v-if="missing">
-        <h2>微信的记录放在哪儿？</h2>
-        <p>抱歉，我没能找到微信存放聊天记录的地方。请点开电脑微信左下角的「☰」，沿着这条路径找一找。</p>
-        <div class="path">设置 <span>›</span> 账号与存储 <span>›</span> 存储位置</div>
-        <p>选择那里显示的文件夹就好，通常叫 <b>xwechat_files</b>。不用更改微信设置。</p>
-        <button v-if="embedded" class="button" :disabled="disabled" @click="emit('directory')">
-          {{ picking ? '正在选择…' : '选择微信存储位置' }}
-        </button>
-        <details :open="!embedded">
-          <summary>粘贴文件夹路径</summary>
-          <form class="inline-form" @submit.prevent="emit('directory', path.trim())">
-            <label class="field"><input id="location" v-model="path" aria-label="微信存储位置" placeholder="粘贴存储位置" required></label>
-            <button id="locate" class="button quiet" :disabled="disabled || !path.trim()">确认</button>
-          </form>
-        </details>
-      </template>
-      <template v-else>
-        <h2>{{ status === 'inactive' ? '先去登录一下微信吧' : '还没认出你的账号' }}</h2>
-        <p>{{ status === 'inactive' ? '请先在这台电脑上打开微信并登录。等你回来，我们就开始。'
-          : '暂时没能确认你正在使用哪个微信账号。请确认电脑微信已经登录，再回来试一次。' }}</p>
-      </template>
+      <h2>微信的记录放在哪儿？</h2>
+      <p>抱歉，我没能找到微信存放聊天记录的地方。请点开电脑微信左下角的「☰」，沿着这条路径找一找。</p>
+      <div class="path">设置 <span>›</span> 账号与存储 <span>›</span> 存储位置</div>
+      <p>选择那里显示的文件夹就好，通常叫 <b>xwechat_files</b>。不用更改微信设置。</p>
+      <button v-if="embedded" class="button" :disabled="disabled" @click="emit('directory')">
+        {{ picking ? '正在选择…' : '选择微信存储位置' }}
+      </button>
+      <details :open="!embedded">
+        <summary>粘贴文件夹路径</summary>
+        <form class="inline-form" @submit.prevent="emit('directory', path.trim())">
+          <label class="field"><input id="location" v-model="path" aria-label="微信存储位置" placeholder="粘贴存储位置" required></label>
+          <button id="locate" class="button quiet" :disabled="disabled || !path.trim()">确认</button>
+        </form>
+      </details>
     </div>
     <button type="button" class="text-link retry" :disabled="disabled" @click="emit('retry')">
-      {{ pending ? '正在检测…' : '重新检测' }}
+      {{ pending ? '正在刷新…' : '刷新本机账号' }}
     </button>
   </div>
 </template>

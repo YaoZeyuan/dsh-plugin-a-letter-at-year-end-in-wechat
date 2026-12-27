@@ -74,7 +74,11 @@ try {
   const preparePath = pageUrl.pathname + 'api/prepare'
   const isPrepare = request => request.method() === 'POST' && new URL(request.url()).pathname === preparePath
   let prepareRequests = 0
-  page.on('request', request => { if (isPrepare(request)) prepareRequests++ })
+  let accountRefreshRequests = 0
+  page.on('request', request => {
+    if (isPrepare(request)) prepareRequests++
+    if (request.method() === 'POST' && new URL(request.url()).pathname === pageUrl.pathname + 'api/detect') accountRefreshRequests++
+  })
   if (!manual) {
     // Only the desktop dialog is simulated. The real DSH sidebar, iframe
     // message exchange and local account discovery run in the installed plugin.
@@ -221,6 +225,14 @@ try {
   const framePath = () => panel.locator('body').evaluate(() => window.location.pathname)
   const workspacePath = pageUrl.pathname + 'workspace'
   assert.equal(await framePath(), workspacePath, '启动后应打开专用工作区路由')
+  assert.equal(accountRefreshRequests, 0, '启动时不应额外提交活动账号检测')
+  const startedFrame = await (await iframe.elementHandle()).contentFrame()
+  assert.ok(startedFrame)
+  await startedFrame.goto(pageUrl.href)
+  await panel.locator('#start:enabled').waitFor()
+  assert.equal(accountRefreshRequests, 0, '服务运行中重新打开首页不应自动检测活动账号')
+  await panel.locator('#start').click()
+  await chooseLocation.waitFor()
   if (manual) {
     await panel.getByText('粘贴文件夹路径', { exact: true }).click()
     await panel.locator('#location').fill(dataLocation)
@@ -237,6 +249,14 @@ try {
   assert.equal(await selected.getByText('合成账号', { exact: true }).count(), 0, '首次授权前不读取联系人资料')
   assert.equal(avatarRequests, 0)
   assert.equal(await panel.locator('#ready-account').count(), 0)
+  const [accountRefresh] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === pageUrl.pathname + 'api/detect'),
+    panel.getByRole('button', { name: '刷新本机账号', exact: true }).click(),
+  ])
+  assert.ok(accountRefresh.ok(), '用户可以主动刷新本机账号列表')
+  assert.equal(accountRefreshRequests, 1)
+  await selected.getByText(fixture.source.account, { exact: true }).waitFor()
+  assert.ok(await prepareButton.isEnabled(), '刷新后保留已发现账号的选择')
   await cancelConsent()
 
   await openConsent()

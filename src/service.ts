@@ -2,8 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { isAbsolute, join, normalize } from 'node:path'
 import { prepareAutomaticReading, type AutomaticReadingResult } from '../reader/dist/accounts/automatic-keys.js'
-import { deleteCachedKeys } from '../reader/dist/accounts/local-key-files.js'
-import type { DesktopAccounts } from './desktop-accounts.js'
+import { deleteCachedKeys, readCachedManifest } from '../reader/dist/accounts/local-key-files.js'
 import { avatarResource } from '../reader/dist/messages/message-structured.js'
 import * as data from './data.js'
 import { fallbackLetterFont, importLetterFont, letterFontFile } from './letter-font.js'
@@ -276,7 +275,7 @@ interface QuickCapability {
 interface ServiceOptions {
   dataDir: string
   startSupported?: boolean
-  detectAccounts?: (sources: StoredSource[]) => Promise<DesktopAccounts>
+  cachedManifest?: (source: Source) => Buffer | undefined
   conversation?: LetterConversation
   quickWriter?: {
     capability(force?: boolean): Promise<QuickCapability>
@@ -297,8 +296,7 @@ interface ActiveTask {
 export class LetterService {
   #root: string
   readonly #startSupported: boolean
-  readonly #detectAccounts: ServiceOptions['detectAccounts']
-  #desktop?: DesktopAccounts
+  readonly #cachedManifest: NonNullable<ServiceOptions['cachedManifest']>
   #conversation: ServiceOptions['conversation']
   #quickWriter: ServiceOptions['quickWriter']
   #quickCapability: QuickCapability = { available: false }
@@ -324,12 +322,12 @@ export class LetterService {
   #mutations: Promise<unknown> = Promise.resolve()
 
   constructor({
-    dataDir, startSupported = true, detectAccounts, conversation, quickWriter, backend = data, discover = discoverSources, automaticKeys,
+    dataDir, startSupported = true, cachedManifest, conversation, quickWriter, backend = data, discover = discoverSources, automaticKeys,
   }: ServiceOptions) {
     if (!isAbsolute(dataDir)) throw new Error('岁末来信数据目录须为绝对路径')
     this.#root = dataDir
     this.#startSupported = startSupported
-    this.#detectAccounts = detectAccounts
+    this.#cachedManifest = cachedManifest ?? (source => readCachedManifest(dataDir, source.account, source.databasePath))
     this.#conversation = conversation
     this.#quickWriter = quickWriter
     this.#backend = backend
@@ -360,31 +358,15 @@ export class LetterService {
   }
 
   #accounts() {
-    const active = this.#desktop
-    return active ? this.#candidates().filter(source => active.ids.includes(source.id)) : this.#candidates()
+    return this.#candidates()
   }
 
-  async #detect(rescan = false) {
+  async #refreshAccounts(rescan = false) {
     if (rescan) this.#discovered = await this.#discover()
-    if (!this.#detectAccounts) return
-    const unique = new Map<string, StoredSource>()
-    for (const source of this.#candidates()) {
-      const key = sourcePathKey(source.databasePath)
-      if (!unique.has(key) || source.id === this.#verified?.id) unique.set(key, source)
-    }
-    this.#desktop = await this.#detectAccounts([...unique.values()]).catch(() => ({ status: 'unknown' as const, ids: [] }))
-    const ids = this.#desktop.ids
+    const ids = this.#accounts().map(source => source.id)
     if (this.#verified && !ids.includes(this.#verified.id)) this.#clearPreparation()
-    this.#selected = this.#verified?.id ?? (ids.length === 1 ? ids[0] : undefined)
-  }
-
-  async #confirmActive(id: unknown) {
-    if (!this.#detectAccounts) return
-    this.#idle()
-    await this.#detect()
-    if (typeof id !== 'string' || !this.#desktop?.ids.includes(id)) {
-      fail(409, '暂时无法确认这个账号还在使用，请检查电脑微信后重新检测。')
-    }
+    this.#selected = this.#verified?.id ?? (ids.includes(this.#selected ?? '')
+      ? this.#selected : ids.length === 1 ? ids[0] : undefined)
   }
 
   async #loadProfiles() {
@@ -459,7 +441,6 @@ export class LetterService {
     return {
       running: this.#running,
       startSupported: this.#startSupported,
-      accountStatus: this.#desktop?.status,
       sources: this.#running ? this.#accounts().map(({ id, account, label }) => ({
         id, account, label, ...this.#profiles.get(id),
       })) : [],
@@ -539,9 +520,9 @@ export class LetterService {
     const sources = await readJson(join(this.#root, 'sources.json'), [])
     if (!Array.isArray(sources)) fail(422, '本机账号配置格式无效')
     this.#sources = sources.map(readStoredSource).filter(source => source !== undefined)
-    this.#discovered = await this.#discover()
-    await this.#detect()
-    await this.loadHistory(true)
+    const [discovered] = await Promise.all([this.#discover(), this.loadHistory(true)])
+    this.#discovered = discovered
+    await this.#refreshAccounts()
     this.#running = true
   }
 
@@ -552,7 +533,6 @@ export class LetterService {
       await active.done
     }
     this.#running = false
-    this.#desktop = undefined
     this.#clearPreparation()
     this.#selected = undefined
     await this.#profileWrites
@@ -648,6 +628,22 @@ export class LetterService {
             prepared = undefined
             configuredFailed = true
             notice = message(error, '已登记的读取配置暂不可用')
+          }
+        }
+        if (!verifiedResult) {
+          // Reuse the selected account's existing credentials before any automatic preparation.
+          try {
+            bytes = this.#cachedManifest(source)
+            if (bytes) {
+              prepared = { id: source.id, account: source.account, databasePath: source.databasePath, manifestBytes: bytes }
+              verifiedResult = await this.#backend.verifySource(prepared, { signal })
+            }
+          } catch (error) {
+            if (signal.aborted) throw error
+            bytes?.fill(0)
+            bytes = undefined
+            prepared = undefined
+            notice = '已保存的读取资料暂不可用，需要重新准备。'
           }
         }
         if (!verifiedResult) {
@@ -1107,26 +1103,18 @@ export class LetterService {
         this.#session()
         if (action === 'detect') {
           this.#idle()
-          await this.#detect(true)
-          // DSH may remount the panel when switching conversations. Keep a
-          // matching sole account in this session. #detect clears stale ones.
-          if (this.#desktop && this.#desktop.ids.length > 1) {
-            this.#clearPreparation()
-            this.#selected = undefined
-          }
+          await this.#refreshAccounts(true)
         } else if (action === 'sources' || action === 'discover') {
           if (action === 'sources') await this.#addSource(input)
           else await this.#discoverAt(input)
-          await this.#detect()
+          await this.#refreshAccounts()
         } else if (action === 'prepare' || action === 'verify') {
-          await this.#confirmActive(input.id)
           const prepared = await this.#prepare(input)
           if (!prepared.verified) return prepared
           await this.#canUseQuick()
         } else if (action === 'logout') {
           this.#logout(input)
         } else if (action === 'rank' || action === 'export') {
-          await this.#confirmActive(this.#verified?.id)
           if (action === 'rank') this.#rankGroups(input)
           else await this.#export(input)
         } else if (action === 'resume') await this.#resume(id, input)

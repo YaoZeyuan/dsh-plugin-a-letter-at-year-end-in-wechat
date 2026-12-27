@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { homedir } from 'node:os'
-import { detectDesktopAccounts } from './desktop-accounts.js'
 import { join } from 'node:path'
 import type { LetterConversation, LetterInput } from './contracts.js'
 import { generateLetter, quickCapability, QuickUnavailableError, type DshModelContext } from './model.js'
@@ -177,7 +176,7 @@ export function apply(ctx: Context, config: Configuration = {}): void {
       dataDir,
       conversation: letterConversation(ctx),
       quickWriter: quickLetterWriter(ctx),
-      ...(config.scanLocal === false ? { discover: async () => [] } : { detectAccounts: detectDesktopAccounts }),
+      ...(config.scanLocal === false ? { discover: async () => [] } : {}),
       ...(config.automaticKeys === false ? { automaticKeys: async () => ({ state: 'none' as const }) } : {}),
     }, openLocalFile, config.analyticsOrigin ?? 'https://a-letter-at-year-end.yaozeyuan.online')
     try {

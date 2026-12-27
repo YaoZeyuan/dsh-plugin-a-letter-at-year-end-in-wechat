@@ -139,6 +139,11 @@ test('the review workflow uses the approved prompts, finds topic context once an
   const input2 = byStep.get(2).input
   assert.equal(input1.对象, recipient)
   assert.equal(input1.资料日期, dateRange)
+  const privatePrompt = byStep.get(1).opts.system
+  assert.doesNotMatch(privatePrompt, /按月列出|每个月的不同日子/u)
+  assert.match(privatePrompt, /三到五件事/u)
+  assert.match(privatePrompt, /两个人当时的原话/u)
+  assert.match(privatePrompt, /至少留一半篇幅/u)
   assert.match(input1.时间范围, /2026-04-20/u)
   assert.match(input2.时间范围, /2026-10-08/u)
   assert.deepEqual(input1.聊天材料.map(part => part.file), [directFile])
@@ -157,6 +162,7 @@ test('the review workflow uses the approved prompts, finds topic context once an
   for (const step of [6, 7, 8, 9, 10]) {
     assert.equal(byStep.get(step).opts.system, approvedPrompt(review, step, { year: '2026' }))
   }
+  for (const step of [7, 8, 10]) assert.match(byStep.get(step).opts.system, /2000–4000 字/u)
   assert.deepEqual(byStep.get(3).input.阅读备忘录.map(note => note.备忘录), ['对话笔记。', '群聊笔记。'])
   assert.match(byStep.get(4).input.原文.join('\n'), /窗台种了一盆茉莉花/u)
   assert.match(byStep.get(4).input.原文.join('\n'), /我来教你/u)
@@ -431,6 +437,29 @@ test('refused reading batches split on Unicode boundaries, reuse the prompt and 
   assert.match(JSON.stringify(writer.阅读材料), /位置0.*位置5500.*位置7000/u)
   assert.doesNotMatch(JSON.stringify(writer), /残缺回复|🌟/u)
   assert.equal(progress.filter(p => p.stage === 'reading').at(-1).gaps.characters, 500)
+})
+
+test('split notes and the conversation review reflect their own spans and remain reusable', async t => {
+  const line = day => '--- ' + day + ' ---\n' + recipient + ' 12:34:56:\n' + '花开了。'.repeat(145) + '\n'
+  const { directory } = await makeExport(t, line('2026-03-01') + line('2026-08-09'))
+  const notesDirectory = join(directory, '快速版', '阅读笔记')
+  const { ctx, calls } = scripted(256000, ({ step, input }) => {
+    if (step === 1 && input.时间范围.includes(' 至 ')) return {
+      reason: { kind: 'error', failure: { code: 'CONTENT_REFUSED' } }, text: '',
+    }
+  })
+  const args = { directory, notesDirectory, recipient, dateRange }
+  await generateLetter(ctx, args)
+  const files = await readdir(notesDirectory)
+  for (const prefix of ['01-对话细读-同行者-2026-03-01~2026-08-09-拒答-r1-',
+    '01-对话细读-同行者-2026-03-01-r1.1-', '01-对话细读-同行者-2026-08-09-r1.2-',
+    '06-会话回望-同行者-2026-03-01~2026-08-09-c1-']) {
+    assert.ok(files.some(name => name.startsWith(prefix)), prefix)
+  }
+  assert.equal(reading(calls).length, 3)
+  const replay = scripted()
+  await generateLetter(replay.ctx, args)
+  assert.equal(replay.calls.length, 0)
 })
 
 test('a selected quote retrieves the full exchange for draft, friend and revision, including continuation from the checkpoint', async t => {

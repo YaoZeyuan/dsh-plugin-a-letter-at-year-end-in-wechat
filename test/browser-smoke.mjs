@@ -435,7 +435,7 @@ try {
     const prompt = await readFile(join(directory, '写信提示词.md'), 'utf8')
     assert.match(prompt, /摘记索引\.txt/u)
     const noteIndex = await readFile(join(directory, '摘记索引.txt'), 'utf8')
-    assert.match(noteIndex, /快速版\/阅读笔记\/(?:01-对话细读|02-群聊细读)-r1-[a-f0-9]{64}\.md · 文件 1 第/u)
+    assert.match(noteIndex, /快速版\/阅读笔记\/(?:01-对话细读|02-群聊细读)-[^\r\n/]+-\d{4}-\d{2}-\d{2}(?:~\d{4}-\d{2}-\d{2})?-r1-[a-f0-9]{64}\.md · 文件 1 第/u)
     const index = await readFile(join(inputs, '导出索引.txt'), 'utf8')
     assert.match(index, /岁末来信/)
     const file = await readFile(join(directory, '来信.html'), 'utf8')

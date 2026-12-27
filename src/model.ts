@@ -9,13 +9,13 @@ import { hasLetterBody } from './letter-quotes.js'
 import { type IndexedMessage, indexMessages } from './workflow-index.js'
 import {
   type ChatPart, type ChatRange, conversationDetails, listedExports, loadBatch, planBatches,
-  prepareNotesDirectory, readNote, saveNote, splitReading,
+  prepareNotesDirectory, readingPeriod, readNote, saveNote, splitReading,
 } from './workflow-materials.js'
 import {
   type DshModelContext, type Prompt, type Stage, characters, concurrency, inputSize,
   QuickUnavailableError, RequestProblem, resolveRoute, WorkflowClient,
 } from './workflow-model.js'
-import { noteFiles, noteName } from './workflow-notes.js'
+import { type NoteSource, noteFiles, noteName } from './workflow-notes.js'
 import { approvedPrompts } from './workflow-prompts.js'
 import { collectTopic, decodeTopics, type Topic } from './workflow-research.js'
 
@@ -84,15 +84,6 @@ function promptFor(approved: ApprovedPrompts, step: Step, fields: Fields, materi
 
 function dateSpan(start?: string, end?: string) {
   return start && end && start !== end ? start + ' 至 ' + end : start ?? end
-}
-
-function rangeDates(part: ChatPart, fallback: string) {
-  let first = part.previousDate, last = first
-  for (const [, date] of part.text.matchAll(/^--- (\d{4}-\d{2}-\d{2}) ---\r?$/gmu)) {
-    first ??= date
-    last = date
-  }
-  return dateSpan(first, last) ?? fallback
 }
 
 function sourceRanges(parts: ChatPart[]) {
@@ -208,7 +199,7 @@ export async function generateLetter(ctx: DshModelContext, {
   const client = new WorkflowClient(ctx, model, signal, log)
 
   async function complete<T>(step: Step, id: string, prompt: Prompt, decode: Decoder<T>,
-    ranges?: ReturnType<typeof sourceRanges>): Promise<T> {
+    ranges?: ReturnType<typeof sourceRanges>, source?: NoteSource): Promise<T> {
     signal.throwIfAborted()
     if (inputSize(prompt) > Math.min(model.budget, 300_000)) {
       throw new RequestProblem('context', '当前步骤的完整输入超出模型预算，已保存笔记。可以改用 DSH 对话。')
@@ -216,8 +207,10 @@ export async function generateLetter(ctx: DshModelContext, {
     const stage = modelStage(step)
     const key = createHash('sha256').update(JSON.stringify([4, step, model.route, client.effort(stage), prompt])).digest('hex')
     const file = (format: 'md' | 'refused') => {
-      const name = filesByKey.get(key + '.' + format) ?? noteName(id, key, format, false, step)
-      return cache ? join(cache, name) : undefined
+      if (!cache) return
+      const name = filesByKey.get(key + '.' + format) ??
+        noteName(id, key, format, false, step, source && { ...source, directory: cache })
+      return join(cache, name)
     }
     const cached = file('md')
     const refused = step <= 2 ? file('refused') : undefined
@@ -288,12 +281,14 @@ export async function generateLetter(ctx: DshModelContext, {
     let skipped = 0, omitted = 0, timedOut = 0
     async function visit(part: ChatPart, id: string, contextRecovery = false): Promise<void> {
       signal.throwIfAborted()
-      const range = rangeDates(part, dateRange!)
+      const period = readingPeriod(part)
+      const range = dateSpan(period.firstDate, period.lastDate) ?? dateRange!
       try {
-        const text = await complete(info.step, id, readingPrompt(info, range, [part]), markdown, sourceRanges([part]))
+        const text = await complete(info.step, id, readingPrompt(info, range, [part]), markdown,
+          sourceRanges([part]), { title: info.title, ...period })
         notes.push({ 会话: info.title, 时间范围: range, 备忘录: text })
         accepted.push({ file: ranges[0].file, offset: part.byteOffset, size: Buffer.byteLength(part.text),
-          firstLine: part.firstLine, lastLine: part.lastLine, previousDate: part.previousDate })
+          firstLine: part.firstLine, lastLine: part.lastLine, previousDate: part.previousDate, ...period })
       } catch (error) {
         signal.throwIfAborted()
         if (!(error instanceof RequestProblem)) throw error
@@ -426,13 +421,18 @@ export async function generateLetter(ctx: DshModelContext, {
   // Read across batches of the same conversation before comparing relationships.
   // The source number, not a possibly shared display name, identifies a file.
   async function readConversations(readings: Memo[][], messages: IndexedMessage[]) {
-    const groups = new Map<number, { info: typeof details[number]; notes: string[]; own: IndexedMessage[] }>()
+    const groups = new Map<number, { info: typeof details[number]; notes: string[]; own: IndexedMessage[]; period: NoteSource }>()
     for (const [i, items] of readings.entries()) {
       if (!items.length) continue
       const { ranges, info } = batches[i]
       const source = ranges[0].file.source
       let group = groups.get(source)
-      if (!group) groups.set(source, group = { info, notes: [], own: [] })
+      if (!group) groups.set(source, group = { info, notes: [], own: [], period: { title: info.title } })
+      const { period } = group
+      for (const { firstDate, lastDate } of included[i]) {
+        if (firstDate && (!period.firstDate || firstDate < period.firstDate)) period.firstDate = firstDate
+        if (lastDate && (!period.lastDate || lastDate > period.lastDate)) period.lastDate = lastDate
+      }
       for (const m of items) group.notes.push('## ' + m.会话 + ' · ' + m.时间范围 + '\n\n' + m.备忘录)
     }
     for (const m of messages) if (m.own) groups.get(m.source)?.own.push(m)
@@ -441,7 +441,7 @@ export async function generateLetter(ctx: DshModelContext, {
     if (!tasks.length) return { primary, reading: primary, count: 0 }
     const views = new Map<number, string>()
     await pass('merging', tasks.length, async index => {
-      const [source, { info, notes, own }] = tasks[index]
+      const [source, { info, notes, own, period }] = tasks[index]
       const batch = 'c' + source
       const build = (memo: string[], samples: string[]) => makePrompt(6, {
         会话: info.title, 类型: info.step === 2 ? '群聊' : '对话', 分段笔记: memo, 本人发言: samples,
@@ -451,10 +451,10 @@ export async function generateLetter(ctx: DshModelContext, {
       // chance to notice a voice or a moment no earlier memo happened to quote.
       const share = Math.min(18_000, Math.max(Math.floor(room / 6), room - itemsCost(notes)))
       const samples = personalSamples(own, share)
-      const memos = fitReadingNotes(notes, room - itemsCost(samples))
+      const memos = fitReadingNotes(notes, room - itemsCost(samples), { keepScenes: info.step === 1 })
       if (!memos.length) return
       try {
-        const text = await complete(6, batch, build(memos, samples), markdown)
+        const text = await complete(6, batch, build(memos, samples), markdown, undefined, period)
         if (text.trim()) views.set(source, '## ' + info.title + ' · 会话回望\n\n' + text)
       } catch (error) {
         signal.throwIfAborted()

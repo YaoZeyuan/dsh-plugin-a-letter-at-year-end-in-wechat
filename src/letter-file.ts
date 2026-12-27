@@ -2,15 +2,19 @@ type LetterDates = { title: string; createdAt: string }
 
 const yearInBeijing = new Intl.DateTimeFormat('zh-CN', { year: 'numeric', timeZone: 'Asia/Shanghai' })
 
+export function filenameText(value: string) {
+  return value
+    .replace(/[\p{Cc}\p{Cs}\p{Bidi_Control}\p{Zl}\p{Zp}]/gu, '')
+    .replace(/[<>:"/\\|?*]/gu, ch => String.fromCharCode(ch.charCodeAt(0) + 0xfee0))
+    .trim()
+}
+
 export function letterFilename(task: LetterDates, nickname?: string): string {
   // A rolling year can span two calendar years. Match the year on the stamp.
   const endYear = task.title.match(/\b\d{4}(?=-\d{2}-\d{2})/gu)?.at(-1)
   const created = new Date(task.createdAt)
   const year = endYear ?? (Number.isFinite(created.valueOf()) ? yearInBeijing.format(created).slice(0, 4) : '')
-  const safe = (nickname ?? '')
-    .replace(/[\p{Cc}\p{Cs}\p{Bidi_Control}]/gu, '')
-    .replace(/[<>:"/\\|?*]/gu, ch => String.fromCharCode(ch.charCodeAt(0) + 0xfee0))
-    .trim()
+  const safe = filenameText(nickname ?? '')
   const prefix = year + '岁末来信-', suffix = '亲启.html'
   // Do not split a multi-byte character or truncate the extension.
   let name = ''

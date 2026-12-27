@@ -53,6 +53,19 @@ test('shortening first-pass notes retains source titles, complete lines and the 
   assert.deepEqual(fittingItems(['长'.repeat(200), '短'], 20), ['短'])
 })
 
+test('a private conversation review keeps the whole lead scene ahead of isolated dated quotes', () => {
+  const scene = '### 一盆花的去处\n\n3月1日，她问“搬家时怎么办？”\n\n隔了一周，他把空出来的窗台拍给她看。'
+  const note = '## 同行者 · 春天\n\n## 一、值得重读的谈话\n' + scene +
+    '\n\n### 收拾书架\n4月8日，“旧书要留下吗？”\n' + '后来的回话。'.repeat(60) +
+    '\n\n## 三、原话\n' + '5月1日，“春天好。”\n'.repeat(40)
+  const room = itemsCost(['## 同行者 · 春天\n…\n' + scene]) + 15
+  const result = fitReadingNotes([note], room, { keepScenes: true })
+  assert.ok(result[0].includes(scene))
+  assert.doesNotMatch(result[0], /旧书|收拾书架/u)
+  assert.ok(itemsCost(result) <= room)
+  assert.deepEqual(fitReadingNotes([note], itemsCost([note]), { keepScenes: true }), [note])
+})
+
 test('a second reading samples both long and short personal messages across months without leaking quotes', () => {
   const messages = [
     ...Array.from({ length: 150 }, (_, i) => source('小院里的风铃' + i, i)),

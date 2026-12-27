@@ -352,9 +352,28 @@ export async function saveNote(file: string, text: string, signal: AbortSignal) 
   }
 }
 
+// A split can start in the middle of a day or end just after the next
+// heading. Count only days with content in this particular piece.
+export function readingPeriod(part: Pick<ChatPart, 'text' | 'previousDate'>) {
+  let firstDate: string | undefined, lastDate: string | undefined
+  let current = part.previousDate, offset = 0
+  function includeUntil(end: number) {
+    if (!current || !part.text.slice(offset, end).trim()) return
+    if (!firstDate || current < firstDate) firstDate = current
+    if (!lastDate || current > lastDate) lastDate = current
+  }
+  for (const match of part.text.matchAll(/^--- (\d{4}-\d{2}-\d{2}) ---\r?$/gmu)) {
+    includeUntil(match.index)
+    current = match[1]
+    offset = match.index + match[0].length
+  }
+  includeUntil(part.text.length)
+  return { firstDate, lastDate }
+}
+
 export async function conversationDetails(file: ChatFile, signal: AbortSignal) {
   const filename = file.name.replace(/\.txt$/iu, '')
-  const labeled = /^(?:\d+-)?(对话|单聊|群聊)-(.+)$/u.exec(filename)
+  const labeled = /^(?:(?:\d+|C[a-f0-9]+)-)?(对话|单聊|群聊)-(.+)$/u.exec(filename)
   let title = labeled?.[2] ?? filename
   let group = labeled ? labeled[1] === '群聊' : title.endsWith('群')
   let ownName = ''

@@ -123,21 +123,26 @@ export async function reread(messages: IndexedMessage[], primary: string[], topi
 
 // When full memos do not fit, keep the title and complete lines together
 // with their source. Mark omissions so non-adjacent remarks stay separate.
-function shorterNote(note: string, room: number) {
+function shorterNote(note: string, room: number, keepScenes: boolean): string {
   if (cost(note) <= room) return note
-  const [heading, ...lines] = note.split(/\r?\n/u)
-  if (!heading.startsWith('## ') || !lines.length) return ''
+  const [heading, ...body] = note.split(/\r?\n/u)
+  if (!heading.startsWith('## ') || !body.length) return ''
+  // A private scene can span two paragraphs. Keep its setup and reply
+  // together when several months of memos share one conversation review.
+  const lines = keepScenes ? body.join('\n').split(/(?=^#{1,3} )/mu).flatMap(block =>
+    block.startsWith('### ') ? [block.trimEnd()] : block.split('\n')) : body
   let left = room - cost(heading)
   const gap = escapedLength('\n…\n')
   const candidates = lines.map((text, i) => {
     const dated = /\d{1,2}(?:月|[./-]\d{1,2})/u.test(text)
     const quoted = /[“「"]/u.test(text)
-    return { text, i, priority: Number(dated) * 2 + Number(quoted) }
-  }).filter(line => line.text.trim() && !/^#{1,6} /u.test(line.text))
+    const scene = keepScenes && text.startsWith('### ') && text.includes('\n')
+    return { text, i, priority: scene ? 4 : Number(dated) * 2 + Number(quoted) }
+  }).filter(line => line.text.trim() && (line.priority === 4 || !/^#{1,6} /u.test(line.text)))
   const keep = new Set<number>()
   // A memo often ends with the reader's most personal observations. Within
   // each priority band, alternate ends rather than retaining just its prefix.
-  const ranked = [3, 2, 1, 0].flatMap(priority => {
+  const ranked = [4, 3, 2, 1, 0].flatMap(priority => {
     const band = candidates.filter(entry => entry.priority === priority)
     return band.map((_, i) => band[i % 2 ? band.length - 1 - Math.floor(i / 2) : i / 2])
   })
@@ -147,7 +152,7 @@ function shorterNote(note: string, room: number) {
     left -= size
     keep.add(i)
   }
-  if (!keep.size) return ''
+  if (!keep.size) return keepScenes ? shorterNote(note, room, false) : ''
   let last = -1, result = heading
   for (const [i, text] of lines.entries()) {
     if (!keep.has(i)) continue
@@ -157,12 +162,12 @@ function shorterNote(note: string, room: number) {
   return result
 }
 
-export function fitReadingNotes(notes: string[], room: number) {
+export function fitReadingNotes(notes: string[], room: number, { keepScenes = false } = {}) {
   if (itemsCost(notes) <= room) return notes
   const result: string[] = []
   for (const [index, note] of notes.entries()) {
     const share = Math.floor(room / (notes.length - index))
-    const item = shorterNote(note, share)
+    const item = shorterNote(note, share, keepScenes)
     if (!item) continue
     result.push(item)
     room -= cost(item)

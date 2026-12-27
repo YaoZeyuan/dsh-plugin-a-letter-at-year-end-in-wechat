@@ -14,7 +14,7 @@ export interface ChatPart {
   text: string
 }
 
-interface ChatFile {
+export interface ChatFile {
   source: number
   path: string
   name: string
@@ -30,6 +30,7 @@ export interface ChatRange {
   firstLine: number
   lastLine: number
   previousDate?: string
+  lastDate?: string
 }
 
 const indexName = '导出索引.txt'
@@ -208,7 +209,7 @@ export async function planBatches(files: ChatFile[], room: number, signal: Abort
       bodySize = 0
     }
     function beginRange(): ChatRange {
-      const item = { file, offset, firstLine: line, lastLine: line, previousDate: date, size: 0 }
+      const item = { file, offset, firstLine: line, lastLine: line, previousDate: date, lastDate: date, size: 0 }
       headerSize = entrySize(describe(item, ''))
       if (headerSize >= room) throw new Error('当前模型的输入空间放不下会话信息，请选择 DSH 对话。')
       return item
@@ -242,6 +243,7 @@ export async function planBatches(files: ChatFile[], room: number, signal: Abort
         const size = Buffer.byteLength(text)
         range.size += size
         range.lastLine = line
+        range.lastDate = date
         bodySize += cost
         offset += size
       }
@@ -346,4 +348,30 @@ export async function saveNote(file: string, text: string, signal: AbortSignal) 
   } finally {
     await unlink(temporary).catch(() => {})
   }
+}
+
+export async function conversationDetails(file: ChatFile, signal: AbortSignal) {
+  const filename = file.name.replace(/\.txt$/iu, '')
+  const labeled = /^(?:\d+-)?(对话|单聊|群聊)-(.+)$/u.exec(filename)
+  let title = labeled?.[2] ?? filename
+  let group = labeled ? labeled[1] === '群聊' : title.endsWith('群')
+  let ownName = ''
+  let scope = ''
+  let line = 0
+  for await (const { text, ends } of lines(file, signal)) {
+    signal.throwIfAborted()
+    if (!ends || ++line > 3) break
+    const content = text.trim()
+    if (line === 1) {
+      const header = /^会话 · (群聊|对话|单聊) · (.+)$/u.exec(content)
+      if (!header) break
+      group = header[1] === '群聊'
+      title = header[2]
+    } else if (line === 2) {
+      ownName = /^本人[：:](.+)$/u.exec(content)?.[1].trim() ?? ''
+    } else {
+      scope = /^筛选范围（北京时间）[：:](.+)$/u.exec(content)?.[1].trim() ?? ''
+    }
+  }
+  return { title, step: group ? 2 as const : 1 as const, ownName, scope }
 }

@@ -17,10 +17,11 @@ const phase = computed(() => {
   if (quick?.status === 'writing') {
     const progress = quick.progress
     const round = progress?.round ? ` · 第 ${progress.round} 轮` : ''
-    if (quick.stage === 'rendering') return { index: 5, text: '正在排版并保存来信' }
+    if (quick.stage === 'rendering') return { index: 6, text: '正在排版并保存来信' }
+    if (quick.stage === 'reviewing') return { index: 5, text: '正在审读和修订来信', progress, unit: '项' }
     if (quick.stage === 'writing') return { index: 4, text: '正在为你写信' }
     if (quick.stage === 'merging') return { index: 3, text: '正在选出值得重提的时刻' + round, progress, unit: '组笔记' }
-    if (quick.stage === 'researching') return { index: 2, text: '正在回看原话和后来的回应' + round, progress, unit: '项' }
+    if (quick.stage === 'researching') return { index: 2, text: '正在发现主题、阅读专题' + round, progress, unit: '项' }
     return { index: 1, text: '正在细读你说过的话', progress, unit: '批材料' }
   }
   return { index: 1, text: '正在提交到 DSH 对话' }
@@ -30,7 +31,7 @@ const steps = computed(() => {
   const start = props.task.archiveId ? '打开存档' : '收集材料'
   if (props.task.quick?.status === 'writing' ||
       (props.task.status === 'exporting' && props.task.mode === 'quick')) {
-    return [start, '细读', '回查', '选材', '写信', '排版']
+    return [start, '细读', '专题', '选材', '写信', '审稿', '排版']
   }
   return props.task.mode === 'free' || props.task.status === 'writing' ? [start, '提交 DSH'] : []
 })

@@ -115,7 +115,7 @@ function quickProgress(task: TaskSummary) {
     const processed = Math.min(progress.total, progress.checked + (task.quick.gaps?.batches.length ?? 0))
     return `已处理 ${processed} / ${progress.total} 批材料。`
   }
-  if (task.quick?.stage === 'researching') return `已回查 ${progress.checked} / ${progress.total} 项。`
+  if (task.quick?.stage === 'researching') return `已完成 ${progress.checked} / ${progress.total} 项专题任务。`
   if (task.quick?.stage === 'merging') return `已整理 ${progress.checked} / ${progress.total} 组笔记。`
   return ''
 }

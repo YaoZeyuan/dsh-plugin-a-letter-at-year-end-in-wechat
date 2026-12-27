@@ -46,7 +46,7 @@ export function quickLetterWriter(ctx: Context) {
     const llm = ctx.get?.('llm')
     const agentDefaultModel = ctx.get?.('agentDefaultModel')
     if (typeof llm?.stream === 'function' && typeof agentDefaultModel?.currentSelection === 'function') {
-      return { llm, agentDefaultModel }
+      return { llm, agentDefaultModel, ptcRuntime: ctx.get?.('ptcRuntime') }
     }
   }
   // DSH may switch its default model while the panel is open. Cache only

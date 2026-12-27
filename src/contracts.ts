@@ -59,18 +59,19 @@ export interface ReadingGaps {
 
 export interface LetterProgress {
   gaps?: ReadingGaps
-  stage: 'reading' | 'researching' | 'merging' | 'writing' | 'rendering'
+  stage: 'reading' | 'researching' | 'merging' | 'writing' | 'reviewing' | 'rendering'
   checked: number
   total: number
   active?: number
   round?: number
 }
 
-/** Local checkpoint of the selected notes and their source passages. */
+/** Local checkpoint after annual selection. Older tasks may have source passages. */
 export interface MaterialReview {
   id: string
   notes: string[]
   evidence: Record<string, string>
+  selection?: string
 }
 
 export interface LetterInput {

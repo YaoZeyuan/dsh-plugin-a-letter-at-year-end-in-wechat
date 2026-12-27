@@ -1,3 +1,4 @@
+import type { PtcRuntime } from './workflow-research.js'
 import { setTimeout as delay } from 'node:timers/promises'
 
 interface Route { provider: string; model: string; reasoningEffort?: string }
@@ -24,6 +25,7 @@ interface Stream {
 }
 interface Prepared extends Stream { config: Config; context?: Info['context'] }
 export interface DshModelContext {
+  ptcRuntime?: PtcRuntime
   agentDefaultModel: { currentSelection(): Route | null | undefined }
   llm: Stream & {
     resolveModelInfo?(provider: string, model: string, signal?: AbortSignal): Promise<Info>

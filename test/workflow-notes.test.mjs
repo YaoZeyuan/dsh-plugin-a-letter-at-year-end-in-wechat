@@ -24,6 +24,14 @@ test('note names show the task and preserve the full cache key, including split 
     assert.equal(file, label + '-' + key + '.md')
     assert.equal(noteFiles([file]).get(key + '.md'), file)
   }
+  for (const [step, label] of [[1, '01-对话细读'], [2, '02-群聊细读']]) {
+    const note = noteName('r55.2', key, 'md', false, step)
+    assert.equal(note, label + '-r55.2-' + key + '.md')
+    assert.equal(noteFiles([note]).get(key + '.md'), note)
+    const skipped = noteName('r55.2', key, 'refused', false, step)
+    assert.equal(skipped, label + '-拒答-r55.2-' + key + '.refused')
+    assert.equal(noteFiles([skipped]).get(key + '.refused'), skipped)
+  }
   const refusal = noteName('r55.2', key, 'refused')
   assert.equal(refusal, '02-细读-拒答-r55.2-' + key + '.refused')
   assert.equal(noteFiles([refusal]).get(key + '.refused'), refusal)
@@ -41,25 +49,27 @@ test('a cached result survives a legacy name or a different step number, includi
   const quick = join(directory, '快速版')
   const notesDirectory = join(quick, '阅读笔记')
   await mkdir(chats)
-  await writeFile(join(chats, '读书群.txt'), '春天见。')
-  await writeFile(join(chats, '导出索引.txt'), '岁末来信 · 聊天文本导出\n读书群.txt · 范围内本人 1 条 · 导出 1 条')
+  await writeFile(join(chats, '01-群聊-读书群.txt'), '春天见。')
+  await writeFile(join(chats, '导出索引.txt'), '岁末来信 · 聊天文本导出\n01-群聊-读书群.txt · 范围内本人 1 条 · 导出 1 条')
   let reads = 0
   const ctx = {
     agentDefaultModel: { currentSelection: () => ({ provider: 'test', model: 'scripted' }) },
     llm: {
       async resolveModelInfo() { return { defaultMaxTokens: 256000 } },
       async *stream(options) {
-        const reading = options.messages[0].content[0].text.startsWith('阶段：摘记')
-        if (reading) reads++
-        yield { type: 'text-delta', text: reading ? '春天。' : '晚安。', index: 0 }
+        const [, payload] = options.messages[0].content[0].text.split('\n')
+        const step = JSON.parse(payload).步骤
+        if (step === 2) reads++
+        const text = step === 2 ? '春天。' : step === 3 ? '{"topics":[]}' : '晚安。'
+        yield { type: 'text-delta', text, index: 0 }
         yield { type: 'finish', reason: { kind: 'stop' } }
       },
     },
   }
   const run = () => generateLetter(ctx, { directory, notesDirectory })
   await run()
-  const file = (await readdir(notesDirectory)).find(name => name.endsWith('.md'))
-  assert.match(file, /^02-细读-摘记-r1-[a-f0-9]{64}\.md$/u)
+  const file = (await readdir(notesDirectory)).find(name => name.startsWith('02-群聊细读-r1-') && name.endsWith('.md'))
+  assert.match(file, /^02-群聊细读-r1-[a-f0-9]{64}\.md$/u)
   const legacy = file.slice(-67)
   const moved = noteName('r3', legacy.slice(0, 64), 'md')
   for (const [before, after] of [[file, legacy], [legacy, moved]]) {

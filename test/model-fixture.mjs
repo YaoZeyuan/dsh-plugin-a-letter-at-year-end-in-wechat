@@ -60,16 +60,40 @@ class LetterFixture extends LlmAdapter {
       if (Array.from((options.system || '') + text).length > modelOutputLimit * 0.3) {
         throw new Error('完整输入超出模型输出上限的 30%')
       }
-      if (stage === '写信') {
-        // Only the browser retry scenario gets an incomplete first draft.
-        // Reading and merging still succeed so there are real notes to hand off.
-        result = this.failNextDraft ? '# 合成材料来信' : '## 合成材料来信\n\n这是 **快速模式** 的 Markdown 验收成品。'
-        this.failNextDraft = false
-      } else {
-        // Carry forward a source supplied by the transcript or research task.
-        // A plain reading batch may not include message-level markers yet.
-        const source = /〔\d+:\d+〕/u.exec(text)?.[0] ?? ''
-        result = '- 合成群聊中有可核对的本人发言。' + source
+      const payload = JSON.parse(text.slice(text.indexOf('\n') + 1))
+      switch (payload.步骤) {
+        case 1:
+        case 2:
+          result = '合成聊天中的老朋友喜欢和大家讨论读过的书。'
+          break
+        case 3:
+          result = JSON.stringify({ topics: [] })
+          break
+        case 4:
+          result = '合成专题的阅读笔记。'
+          break
+        case 5:
+          result = JSON.stringify({ selections: payload.候选.slice(0, payload.最多保留).map(({ candidateId }) => ({
+            candidateIds: [candidateId], reason: '留下这份完整笔记。',
+          })) })
+          break
+        case 6:
+          result = '合成材料里可以从谈到好书的那一刻写起。'
+          break
+        case 7:
+          // Only the browser retry scenario gets an incomplete first draft.
+          result = this.failNextDraft ? '# 合成材料来信' : '你好，\n\n今年我们谈了许多好书。'
+          this.failNextDraft = false
+          break
+        case 8:
+        case 9:
+          result = '保留一起读书的细节。'
+          break
+        case 10:
+          result = '## 合成材料来信\n\n这是 **快速模式** 的 Markdown 验收成品。'
+          break
+        default:
+          throw new Error('验收模型没有收到有效的写信步骤')
       }
     } else if (text.includes('收信人："合成账号"') && text.includes('聊天记录/导出索引.txt')) {
       if (options.purpose === undefined) await this.writeLetter(options.sessionId, text)

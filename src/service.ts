@@ -178,7 +178,10 @@ function materialReview(value: unknown): MaterialReview {
   if (!isRecord(value) || !isId(value.id) || !Array.isArray(value.notes) || !value.notes.length ||
       !value.notes.every(note => typeof note === 'string' && note.trim()) || !isRecord(value.evidence) ||
       !Object.values(value.evidence).every(text => typeof text === 'string')) fail(409, MATERIALS_CHANGED)
-  return { id: value.id, notes: value.notes, evidence: value.evidence as Record<string, string> }
+  return {
+    id: value.id, notes: value.notes, evidence: value.evidence as Record<string, string>,
+    ...(typeof value.selection === 'string' && value.selection.trim() ? { selection: value.selection } : {}),
+  }
 }
 
 function reviewDigest(task: Task, contents: string): string {
@@ -220,7 +223,7 @@ function readQuickLetter(value: unknown): QuickLetterSummary | undefined {
     status, hasLetter: false,
     reviewId: isId(value.reviewId) ? value.reviewId : undefined,
     stage: waitingForReview ? 'writing'
-      : stage === 'reading' || stage === 'researching' || stage === 'merging' || stage === 'writing' || stage === 'rendering' ? stage : undefined,
+      : stage === 'reading' || stage === 'researching' || stage === 'merging' || stage === 'writing' || stage === 'reviewing' || stage === 'rendering' ? stage : undefined,
     progress: storedProgress(value.progress),
     gaps: storedGaps(value.gaps),
     error: waitingForReview ? '材料已整理，可以继续写信。' : typeof error === 'string' ? error : undefined,
@@ -959,7 +962,7 @@ export class LetterService {
     let saving: Promise<void> | undefined
     try {
       const input: LetterInput = { directory, notesDirectory: join(output, '阅读笔记'), savedMaterials,
-        recipient: this.#verified?.label, dateRange: task.title, signal,
+        recipient: task.recipient ?? this.#verified?.label, dateRange: task.title, signal,
         onMaterials: async materials => {
           await saving
           signal.throwIfAborted()
